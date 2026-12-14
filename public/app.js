@@ -328,13 +328,26 @@ function showAuth(msg = '') {
   $('authErr').textContent = msg || '';
   refreshCaptcha('auth');
 }
+// 验证码加载失败时给出可见占位图，避免出现「空白框且没有任何提示」。
+const CAPTCHA_FAILED_IMG = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" width="176" height="56"><rect width="176" height="56" fill="#fff7ed"/><text x="88" y="34" text-anchor="middle" fill="#c2410c" font-size="14" font-family="sans-serif">加载失败，点击重试</text></svg>');
 async function refreshCaptcha(which) {
+  const img = which === 'auth' ? $('captchaImg') : $('profileCaptchaImg');
   try {
     const c = await api('/api/captcha');
-    const img = which === 'auth' ? $('captchaImg') : $('profileCaptchaImg');
     img.src = c.image;
     img.dataset.id = c.id;
-  } catch { /* ignore */ }
+    img.alt = '点击更换验证码';
+    img.title = '点击更换';
+  } catch (e) {
+    img.dataset.id = '';
+    img.src = CAPTCHA_FAILED_IMG;
+    img.alt = '验证码加载失败，点击重试';
+    img.title = '点击重试';
+    if (which === 'auth' && !$('authErr').textContent) {
+      $('authErr').textContent = e?.message || '验证码加载失败，请点击图片重试';
+    }
+  }
 }
 $('captchaImg').onclick = () => refreshCaptcha('auth');
 $('profileCaptchaImg').onclick = () => refreshCaptcha('profile');

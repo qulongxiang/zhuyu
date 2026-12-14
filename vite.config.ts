@@ -4,4 +4,6 @@ import { cloudflare } from "@cloudflare/vite-plugin";
 
 export default defineConfig({
 	plugins: [react(), cloudflare()],
+	// 仅本地开发：允许用自定义 Host 复现线上域名访问（生产由 Cloudflare 边缘负责域名绑定）。
+	server: { allowedHosts: true },
 });

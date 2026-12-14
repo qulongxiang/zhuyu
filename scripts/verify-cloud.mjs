@@ -65,8 +65,10 @@ async function main() {
 	ok('API 安全响应头', state.headers.get('x-content-type-options') === 'nosniff' &&
 		!!state.headers.get('content-security-policy') && state.headers.get('x-frame-options') === 'DENY');
 	ok('未登录数据接口 401', (await A('/api/bootstrap')).status === 401);
-	const badHost = await raw({ Host: 'evil.example.com' });
-	ok('非法 Host 被拒绝', badHost.status === 403, `evil=${badHost.status}`);
+	const badHost = await raw({ Host: 'evil..example.com' });
+	ok('畸形 Host 被拒绝', badHost.status === 403, `bad=${badHost.status}`);
+	const customHost = await raw({ Host: 'plan.example.com' }, '/api/captcha');
+	ok('自定义域名可获取验证码', customHost.status === 200 && String(customHost.data).includes('data:image/svg+xml'), `status=${customHost.status}`);
 	const badOrigin = await raw({ Host: 'localhost:5173', Origin: 'https://evil.example.com', 'Content-Type': 'application/json' }, '/api/auth/register', 'POST', '{}');
 	ok('跨站 Origin 被拒绝', badOrigin.status === 403, `status=${badOrigin.status}`);
 	const oversize = await raw({ Host: 'localhost:5173', 'Content-Type': 'application/json', 'Content-Length': 5 * 1024 * 1024 }, '/api/auth/login', 'POST', 'x'.repeat(5 * 1024 * 1024));

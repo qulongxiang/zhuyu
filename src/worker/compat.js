@@ -131,15 +131,22 @@ const bareHost = (h) => {
 	return v.split(':')[0];
 };
 
-// 云端版主机白名单：本机开发、*.workers.dev、以及显式配置的自定义域名。
+// 云端版主机策略：Cloudflare 边缘只会把「已绑定到该 Worker」的域名路由进来，
+// 因此默认信任请求 Host（自定义域名即可直接使用，不再需要额外配置）；
+// 显式设置 ALLOWED_HOSTS 时切换为严格白名单模式。两种模式都拒绝畸形 Host。
 export function createHostGate(env) {
 	const allowed = new Set(['localhost', '127.0.0.1', '::1']);
-	for (const h of String(env?.ALLOWED_HOSTS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)) allowed.add(h);
+	const explicit = String(env?.ALLOWED_HOSTS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean);
+	for (const h of explicit) allowed.add(h);
+	const strict = explicit.length > 0;
+	const validHost = (h) => /^[a-z0-9.:\[\]-]+$/i.test(h) && h.length <= 253 && !h.includes('..') && !/\s/.test(h);
 	return {
 		allowed,
+		strict,
 		hostOk(header) {
 			const h = bareHost(header);
-			return !!h && (allowed.has(h) || h.endsWith('.workers.dev'));
+			if (!h || !validHost(h)) return false;
+			return strict ? (allowed.has(h) || h.endsWith('.workers.dev')) : true;
 		},
 		originOk(origin, hostHeader) {
 			if (!origin) return true; // 无 Origin 的非浏览器客户端放行
@@ -261,6 +268,9 @@ CREATE TABLE IF NOT EXISTS suggestions (
 );
 CREATE TABLE IF NOT EXISTS snapshots (
   name TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS captchas (
+  id TEXT PRIMARY KEY, code TEXT NOT NULL, expires_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_plan ON tasks(plan_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_scheduled ON tasks(scheduled_at);

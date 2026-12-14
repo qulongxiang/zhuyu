@@ -34,7 +34,7 @@
 npm install
 npm run dev        # http://localhost:5173
 npm run check      # tsc + vite build + wrangler deploy --dry-run
-node scripts/verify-cloud.mjs   # 26 项端到端自检（需 dev 已启动）
+node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 ```
 
 `.dev.vars` 可放本地环境变量（已被 gitignore 排除）。
@@ -57,7 +57,11 @@ node scripts/verify-cloud.mjs   # 26 项端到端自检（需 dev 已启动）
 
 ### 自定义域名
 
-绑定自定义域名后，设置变量 `ALLOWED_HOSTS=你的域名`（多个用逗号分隔），否则 Host 白名单只接受 `*.workers.dev` 与本机开发地址。
+绑定自定义域名后**无需额外配置**即可访问：Cloudflare 边缘只会把已绑定到该 Worker 的域名路由进来，因此 Host 校验默认信任请求域名，仅拒绝畸形 Host。若需要更严格的白名单，设置变量 `ALLOWED_HOSTS=你的域名`（多个用逗号分隔），此时只接受该列表、`*.workers.dev` 与本机开发地址。跨站 Origin 校验始终开启。
+
+### 验证码
+
+验证码为服务端生成的 SVG（data URI），状态存放在 DO SQLite 中，重新部署或 DO 重启后已显示的验证码仍然有效；单图最多尝试 3 次、3 分钟过期。获取额度为每 IP 每分钟 90 次，接口失败时前端会显示「加载失败，点击重试」占位图并提示原因，不会再出现无提示的空白验证码。
 
 ## 安全与数据边界
 

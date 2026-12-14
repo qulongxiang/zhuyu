@@ -20,7 +20,7 @@ let lastUid = null;
 
 const limiters = {
   global: createLimiter({ windowMs: 60000, max: 600, label: 'global' }),
-  captcha: createLimiter({ windowMs: 60000, max: 30, label: 'captcha' }),
+  captcha: createLimiter({ windowMs: 60000, max: 90, label: 'captcha' }),
   login: createLimiter({ windowMs: 10 * 60000, max: 12, label: 'login' }),
   register: createLimiter({ windowMs: 3600000, max: 8, label: 'register' }),
   heavy: createLimiter({ windowMs: 60000, max: 20, label: 'heavy' })
@@ -136,17 +136,19 @@ function verifyPassword(password, stored) {
   } catch { return false; }
 }
 
-const captchas = new Map();
+// 验证码持久化在 DO SQLite 中：Worker 重新部署 / DO 重启后用户手上的图仍然有效。
 function newCaptcha() {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let text = '';
-  for (let i = 0; i < 5; i++) text += chars[randomInt(chars.length)]; // 密码学安全随机
+  let code = '';
+  for (let i = 0; i < 5; i++) code += chars[randomInt(chars.length)]; // 密码学安全随机
   const id = randomUUID();
-  captchas.set(id, { text, expires: Date.now() + 3 * 60 * 1000, tries: 0 });
-  // 过期清理 + 数量上限，防止匿名请求塞满内存
-  for (const [k, v] of captchas) if (v.expires < Date.now()) captchas.delete(k);
-  while (captchas.size > 500) captchas.delete(captchas.keys().next().value);
-  const glyphs = [...text].map((c, i) => {
+  const now = Date.now();
+  db.prepare('DELETE FROM captchas WHERE expires_at < ?').run(now);
+  db.prepare('INSERT INTO captchas (id, code, expires_at, tries) VALUES (?, ?, ?, 0)').run(id, code, now + 3 * 60 * 1000);
+  // 数量上限，防止匿名请求塞满存储
+  const over = db.prepare('SELECT id FROM captchas ORDER BY rowid DESC LIMIT -1 OFFSET 500').all();
+  for (const r of over) db.prepare('DELETE FROM captchas WHERE id = ?').run(r.id);
+  const glyphs = [...code].map((c, i) => {
     const rot = Math.round((Math.random() - 0.5) * 34);
     const x = 14 + i * 32;
     const y = 40 + Math.round((Math.random() - 0.5) * 8);
@@ -161,13 +163,18 @@ function newCaptcha() {
   return { id, image: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}` };
 }
 function useCaptcha(id, text) {
-  const c = captchas.get(id);
-  if (!c || c.expires < Date.now()) return false;
-  c.tries += 1;
+  const key = String(id || '');
+  const c = db.prepare('SELECT id, code, expires_at, tries FROM captchas WHERE id = ?').get(key);
+  if (!c || Number(c.expires_at) < Date.now()) {
+    db.prepare('DELETE FROM captchas WHERE id = ?').run(key);
+    return false;
+  }
+  const tries = Number(c.tries) + 1;
   // 单个验证码最多尝试 3 次，杜绝离线爆破/OCR 反复试同一个图
-  if (c.tries > 3) { captchas.delete(id); return false; }
-  const ok = String(text || '').trim().toUpperCase() === c.text;
-  if (ok) captchas.delete(id);
+  if (tries > 3) { db.prepare('DELETE FROM captchas WHERE id = ?').run(key); return false; }
+  db.prepare('UPDATE captchas SET tries = ? WHERE id = ?').run(tries, key);
+  const ok = String(text || '').trim().toUpperCase() === c.code;
+  if (ok) db.prepare('DELETE FROM captchas WHERE id = ?').run(key);
   return ok;
 }
 

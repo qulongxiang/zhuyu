@@ -10,7 +10,9 @@ app.all("/api/*", (c) => {
 	const headers = new Headers(c.req.raw.headers);
 	headers.set("x-pt-host", c.req.header("host") || "");
 	headers.set("x-pt-origin", c.req.header("origin") || "");
-	headers.set("x-pt-ip", c.req.header("cf-connecting-ip") || "");
+	headers.set("x-pt-ip", c.req.header("cf-connecting-ip") ||
+		c.req.header("x-forwarded-for")?.split(",")[0]?.trim() ||
+		c.req.header("cf-ray") || "");
 	const stub = c.env.PLAN_DO.get(c.env.PLAN_DO.idFromName("plan-store"));
 	return stub.fetch(new Request(c.req.raw, { headers }));
 });
