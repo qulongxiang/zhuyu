@@ -8,6 +8,10 @@
 		"enabled": true
 	},
 	"upload_source_maps": true,
+	"durable_objects": {
+		"bindings": [{ "name": "PLAN_DO", "class_name": "PlanStore" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["PlanStore"] }],
 	"assets": {
 		"directory": "./dist/client",
 		"not_found_handling": "single-page-application"

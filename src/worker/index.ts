@@ -1,6 +1,19 @@
 import { Hono } from "hono";
-const app = new Hono<{ Bindings: Env }>();
 
-app.get("/api/", (c) => c.json({ name: "Cloudflare" }));
+type PlanEnv = { PLAN_DO: DurableObjectNamespace };
 
+const app = new Hono<{ Bindings: PlanEnv }>();
+
+// 所有数据接口交给唯一的 PlanStore Durable Object：SQLite 存储由 DO 提供，
+// 转发时写入可信的 host/origin/ip 头（覆盖客户端可能伪造的同名头）。
+app.all("/api/*", (c) => {
+	const headers = new Headers(c.req.raw.headers);
+	headers.set("x-pt-host", c.req.header("host") || "");
+	headers.set("x-pt-origin", c.req.header("origin") || "");
+	headers.set("x-pt-ip", c.req.header("cf-connecting-ip") || "");
+	const stub = c.env.PLAN_DO.get(c.env.PLAN_DO.idFromName("plan-store"));
+	return stub.fetch(new Request(c.req.raw, { headers }));
+});
+
+export { PlanStore } from "./store.js";
 export default app;

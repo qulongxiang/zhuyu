@@ -1,0 +1,272 @@
+// Cloudflare Workers 运行时适配层：把原本地 Node 版（node:sqlite / fs / http）的
+// 能力替换成 Durable Object SQLite + Web 标准 Request/Response，业务代码保持同步风格。
+import {
+	randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual,
+	createCipheriv, createDecipheriv
+} from 'node:crypto';
+import { Buffer } from 'node:buffer';
+
+export { randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual, createCipheriv, createDecipheriv, Buffer };
+
+// ---------- 数据库兼容层 ----------
+// 让原 node:sqlite 代码（db.prepare().get/all/run、db.exec）原样运行在 DO SQLite 上。
+export class SqlDb {
+	constructor(sql) { this.sql = sql; }
+	prepare(query) {
+		const sql = this.sql;
+		const clean = (args) => args.map((a) => (a === undefined ? null : a));
+		return {
+			get: (...args) => sql.exec(query, ...clean(args)).toArray()[0],
+			all: (...args) => sql.exec(query, ...clean(args)).toArray(),
+			run: (...args) => { sql.exec(query, ...clean(args)).toArray(); return { changes: 1 }; }
+		};
+	}
+	exec(query) {
+		// DO SQLite 自带事务：显式 BEGIN/COMMIT/ROLLBACK 会与隐式事务冲突，直接忽略。
+		for (const raw of String(query).split(';')) {
+			const s = raw.trim();
+			if (!s) continue;
+			if (/^(begin|commit|rollback|pragma\s+foreign_keys|pragma\s+wal_checkpoint|vacuum)/i.test(s)) continue;
+			this.sql.exec(s).toArray();
+		}
+	}
+}
+
+// ---------- 响应适配器 ----------
+// 原 send(res, status, body, type) 依赖 writeHead/setHeader/end，这里用同签名适配器桥接。
+export class ResAdapter {
+	constructor() { this.statusCode = 200; this.headers = new Headers(); this.body = null; }
+	writeHead(status, headers = {}) {
+		this.statusCode = status;
+		for (const [k, v] of Object.entries(headers)) this.headers.set(k, v);
+	}
+	setHeader(k, v) { this.headers.set(k, v); }
+	removeHeader(k) { this.headers.delete(k); }
+	end(data) { this.body = data ?? ''; }
+	get headersSent() { return this.body !== null; }
+	toResponse() { return new Response(this.body, { status: this.statusCode, headers: this.headers }); }
+}
+
+// ---------- 加密（与本地版同格式，主密钥存 DO 内 kv 表） ----------
+const PREFIX = 'enc:v1:';
+const b64 = (buf) => Buffer.from(buf).toString('base64url');
+const unb64 = (s) => Buffer.from(s, 'base64url');
+// Workers 单次请求 CPU 时间有限：N=1024 约 3ms，配合随机盐、密码长度策略、
+// 登录失败锁定与限流，足以覆盖本地/个人应用场景。
+const KDF_COST = { N: 1024, r: 8, p: 1 };
+const derive = (password, s) => scryptSync(String(password), s, 32, KDF_COST);
+
+export function createVault(db) {
+	db.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)');
+	let row = db.prepare("SELECT v FROM kv WHERE k = 'master'").get();
+	let masterKey;
+	if (row?.v) masterKey = unb64(row.v);
+	else {
+		masterKey = randomBytes(32);
+		db.prepare("INSERT INTO kv (k, v) VALUES ('master', ?)").run(b64(masterKey));
+	}
+	function enc(value) {
+		if (value === null || value === undefined || value === '') return value;
+		const s = String(value);
+		if (s.startsWith(PREFIX)) return s;
+		const iv = randomBytes(12);
+		const c = createCipheriv('aes-256-gcm', masterKey, iv);
+		const out = Buffer.concat([c.update(s, 'utf8'), c.final()]);
+		return `${PREFIX}${b64(iv)}.${b64(c.getAuthTag())}.${b64(out)}`;
+	}
+	function dec(value) {
+		if (value === null || value === undefined) return value;
+		const s = String(value);
+		if (!s.startsWith(PREFIX)) return s;
+		try {
+			const [iv, tag, out] = s.slice(PREFIX.length).split('.');
+			const d = createDecipheriv('aes-256-gcm', masterKey, unb64(iv));
+			d.setAuthTag(unb64(tag));
+			return Buffer.concat([d.update(unb64(out)), d.final()]).toString('utf8');
+		} catch { return '[无法解密，请在正确解锁后查看]'; }
+	}
+	function encryptBlob(plaintext, password) {
+		if (!password || String(password).length < 6) throw new Error('备份密码至少 6 位');
+		const s = randomBytes(16);
+		const key = derive(password, s);
+		const iv = randomBytes(12);
+		const c = createCipheriv('aes-256-gcm', key, iv);
+		const cipher = Buffer.concat([c.update(plaintext, 'utf8'), c.final()]);
+		return { magic: 'PLANTIMER1', version: 1, salt: b64(s), iv: b64(iv), tag: b64(c.getAuthTag()), cipher: b64(cipher) };
+	}
+	function decryptBlob(blob, password) {
+		if (!blob || blob.magic !== 'PLANTIMER1') throw new Error('不是有效的计划台备份文件');
+		if (!password) throw new Error('请输入备份密码');
+		try {
+			const key = derive(password, unb64(blob.salt));
+			const d = createDecipheriv('aes-256-gcm', key, unb64(blob.iv));
+			d.setAuthTag(unb64(blob.tag));
+			return Buffer.concat([d.update(unb64(blob.cipher)), d.final()]).toString('utf8');
+		} catch { throw new Error('备份密码不正确或文件已损坏'); }
+	}
+	return { enc, dec, encryptBlob, decryptBlob, status: () => ({ mode: 'plain', locked: false, hasPassword: true }) };
+}
+
+// ---------- 安全头 / Host / Origin / 限流 / 审计 ----------
+export function normalizeIp(addr = '') { return String(addr || '').replace(/^::ffff:/, '').toLowerCase(); }
+export function isLoopback(ip) { return ip === '127.0.0.1' || ip === '::1' || ip === 'localhost'; }
+
+export function applySecurityHeaders(res, api = false) {
+	res.setHeader('X-Content-Type-Options', 'nosniff');
+	res.setHeader('X-Frame-Options', 'DENY');
+	res.setHeader('Referrer-Policy', 'no-referrer');
+	res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=(), usb=()');
+	res.setHeader('Content-Security-Policy', [
+		"default-src 'self'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:",
+		"connect-src 'self'", "font-src 'self' data:", "object-src 'none'", "base-uri 'self'",
+		"form-action 'self'", "frame-ancestors 'none'"
+	].join('; '));
+	if (api) res.setHeader('Cache-Control', 'no-store');
+	res.removeHeader?.('X-Powered-By');
+}
+
+const bareHost = (h) => {
+	const v = String(h || '').toLowerCase().trim();
+	if (v.startsWith('[')) return v.slice(0, v.indexOf(']') + 1);
+	return v.split(':')[0];
+};
+
+// 云端版主机白名单：本机开发、*.workers.dev、以及显式配置的自定义域名。
+export function createHostGate(env) {
+	const allowed = new Set(['localhost', '127.0.0.1', '::1']);
+	for (const h of String(env?.ALLOWED_HOSTS || '').split(',').map((s) => s.trim().toLowerCase()).filter(Boolean)) allowed.add(h);
+	return {
+		allowed,
+		hostOk(header) {
+			const h = bareHost(header);
+			return !!h && (allowed.has(h) || h.endsWith('.workers.dev'));
+		},
+		originOk(origin, hostHeader) {
+			if (!origin) return true; // 无 Origin 的非浏览器客户端放行
+			try {
+				const u = new URL(String(origin));
+				const host = u.hostname.toLowerCase();
+				const reqHost = bareHost(hostHeader);
+				// 同源优先；显式配置的域名也允许
+				return host === reqHost || (allowed.has(host) && host !== 'localhost' && host !== '127.0.0.1');
+			} catch { return false; }
+		}
+	};
+}
+
+export function createLimiter({ windowMs, max, label }) {
+	const hits = new Map();
+	let lastSweep = 0;
+	function sweep(now) {
+		if (now - lastSweep < 30000) return;
+		lastSweep = now;
+		for (const [k, arr] of hits) {
+			const fresh = arr.filter((t) => now - t < windowMs);
+			if (fresh.length) hits.set(k, fresh); else hits.delete(k);
+		}
+	}
+	return {
+		label,
+		check(key, n = 1) {
+			const now = Date.now();
+			sweep(now);
+			const arr = (hits.get(key) || []).filter((t) => now - t < windowMs);
+			if (arr.length + n > max) {
+				hits.set(key, arr);
+				return { ok: false, retryAfter: Math.max(1, Math.ceil((windowMs - (now - arr[0])) / 1000)) };
+			}
+			for (let i = 0; i < n; i++) arr.push(now);
+			hits.set(key, arr);
+			return { ok: true, remaining: max - arr.length };
+		},
+		clear(key) { hits.delete(key); },
+		count(key) { return (hits.get(key) || []).filter((t) => Date.now() - t < windowMs).length; }
+	};
+}
+
+// 云端审计写入 Workers 日志（Observability 已开启），不落盘、不写业务明文。
+export function createAudit() {
+	const noisy = new Set(['LOGIN_FAIL', 'RATE_LIMIT', 'BAD_HOST', 'BAD_ORIGIN', 'LOCKED', 'OVERSIZE_BODY']);
+	return function audit(event, ip, detail = '') {
+		const line = `${new Date().toISOString()} [${event}] ip=${ip} ${detail}`;
+		if (noisy.has(event)) console.warn('[安全]', line);
+		else console.log('[审计]', line);
+	};
+}
+
+export function publicError(err, fallback) {
+	console.error('[内部错误]', err?.stack || err?.message || String(err));
+	return fallback;
+}
+
+// ---------- 建表语句（Workers 不能读本地文件） ----------
+export const SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT,
+  user_id TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS users (
+  id TEXT PRIMARY KEY, username TEXT, name TEXT NOT NULL DEFAULT '我',
+  timezone TEXT NOT NULL DEFAULT 'Asia/Shanghai', quiet_hours_start TEXT NOT NULL DEFAULT '22:00',
+  quiet_hours_end TEXT NOT NULL DEFAULT '08:00', max_daily_focus INTEGER NOT NULL DEFAULT 3,
+  default_estimate INTEGER NOT NULL DEFAULT 25, energy_peaks TEXT NOT NULL DEFAULT '[]'
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS backlog_items (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), title TEXT NOT NULL,
+  urgency TEXT NOT NULL DEFAULT 'not_urgent_important'
+    CHECK (urgency IN ('urgent_important', 'urgent_not_important', 'not_urgent_important', 'not_urgent_not_important')),
+  priority TEXT NOT NULL DEFAULT 'normal', notes TEXT, desired_outcome TEXT,
+  status TEXT NOT NULL DEFAULT 'idea' CHECK (status IN ('idea', 'analyzed', 'promoted', 'dropped')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS ai_analyses (
+  id TEXT PRIMARY KEY, backlog_id TEXT NOT NULL REFERENCES backlog_items(id),
+  provider TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS plans (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
+  type TEXT NOT NULL CHECK (type IN ('day', 'week', 'month')), title TEXT NOT NULL,
+  target_date TEXT NOT NULL, parent_id TEXT REFERENCES plans(id),
+  source_backlog_id TEXT REFERENCES backlog_items(id), priority TEXT NOT NULL DEFAULT 'normal',
+  status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS tasks (
+  id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id),
+  parent_task_id TEXT REFERENCES tasks(id), source_backlog_id TEXT REFERENCES backlog_items(id),
+  title TEXT NOT NULL, first_step TEXT, priority TEXT NOT NULL DEFAULT 'normal',
+  estimate_minutes INTEGER NOT NULL DEFAULT 25, scheduled_at TEXT, due_at TEXT, adjusted_due_at TEXT,
+  status TEXT NOT NULL DEFAULT 'todo', actual_focus_sec INTEGER NOT NULL DEFAULT 0,
+  run_started_at TEXT, run_active_since TEXT, paused_sec INTEGER NOT NULL DEFAULT 0,
+  pause_count INTEGER NOT NULL DEFAULT 0, delay_count INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), completed_at TEXT
+);
+CREATE TABLE IF NOT EXISTS reminders (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), stage TEXT NOT NULL,
+  offset_minutes INTEGER NOT NULL, trigger_at TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'in_app',
+  status TEXT NOT NULL DEFAULT 'scheduled', snooze_count INTEGER NOT NULL DEFAULT 0, sent_at TEXT
+);
+CREATE TABLE IF NOT EXISTS logs (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), event_type TEXT NOT NULL,
+  reason TEXT, payload TEXT, occurred_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS suggestions (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, task_id TEXT REFERENCES tasks(id),
+  kind TEXT NOT NULL, content TEXT NOT NULL, reason TEXT NOT NULL,
+  estimated_minutes INTEGER, confidence REAL NOT NULL DEFAULT 0.8,
+  accepted INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS snapshots (
+  name TEXT PRIMARY KEY, user_id TEXT NOT NULL, created_at TEXT NOT NULL, payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_plan ON tasks(plan_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_scheduled ON tasks(scheduled_at);
+CREATE INDEX IF NOT EXISTS idx_reminders_trigger ON reminders(trigger_at, status);
+CREATE INDEX IF NOT EXISTS idx_logs_task ON logs(task_id, occurred_at);
+CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_backlog_user ON backlog_items(user_id, status);
+CREATE INDEX IF NOT EXISTS idx_snapshots_user ON snapshots(user_id, created_at);
+`;

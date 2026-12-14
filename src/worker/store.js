@@ -1,0 +1,1015 @@
+// 云端业务层：由本地反拖延计划台（Node + node:sqlite）完整迁移而来。
+// 运行在 Cloudflare Durable Object 的 SQLite 存储上，对外 API 与响应结构保持一致。
+import { DurableObject } from 'cloudflare:workers';
+import {
+  SqlDb, ResAdapter, createVault, createHostGate, createLimiter, createAudit,
+  applySecurityHeaders, normalizeIp, isLoopback, publicError, SCHEMA_SQL,
+  randomUUID, randomBytes, randomInt, scryptSync, timingSafeEqual, Buffer
+} from './compat.js';
+
+export function createStore(ctx, env) {
+const OWNER_ID = 'u-local';
+const SESSION_COOKIE = 'pt_session';
+const SESSION_DAYS = 7;
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const db = new SqlDb(ctx.storage.sql);
+const vault = createVault(db);
+const hostGate = createHostGate(env);
+const audit = createAudit();
+let lastUid = null;
+
+const limiters = {
+  global: createLimiter({ windowMs: 60000, max: 600, label: 'global' }),
+  captcha: createLimiter({ windowMs: 60000, max: 30, label: 'captcha' }),
+  login: createLimiter({ windowMs: 10 * 60000, max: 12, label: 'login' }),
+  register: createLimiter({ windowMs: 3600000, max: 8, label: 'register' }),
+  heavy: createLimiter({ windowMs: 60000, max: 20, label: 'heavy' })
+};
+// 登录失败锁定：同一账号连续失败达到阈值后临时拒绝（不区分账号是否存在，避免枚举）
+const LOGIN_FAIL_MAX = 6;
+const LOGIN_LOCK_MS = 15 * 60000;
+const loginFails = new Map();
+function loginLocked(key) {
+  const rec = loginFails.get(key);
+  return !!rec && rec.until > Date.now();
+}
+function noteLoginFail(key) {
+  const now = Date.now();
+  const rec = loginFails.get(key);
+  const count = rec && rec.until > now ? rec.count + 1 : 1;
+  loginFails.set(key, { count, until: count >= LOGIN_FAIL_MAX ? now + LOGIN_LOCK_MS : now + 600000 });
+  return count;
+}
+function clearLoginFail(key) { loginFails.delete(key); }
+
+// 大模型配置：只从 Workers 环境变量 / secrets 读取，密钥绝不进入响应、日志或前端。
+function aiConfig() {
+  if (env.AI_API_KEY) {
+    return {
+      enabled: true, provider: 'openai',
+      baseUrl: String(env.AI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, ''),
+      apiKey: String(env.AI_API_KEY), model: String(env.AI_MODEL || 'gpt-4o-mini'),
+      source: 'env'
+    };
+  }
+  return { enabled: false, provider: 'local', source: 'none' };
+}
+
+function initSchema() {
+  db.exec(SCHEMA_SQL);
+  if (!db.prepare('SELECT id FROM users WHERE id = ?').get(OWNER_ID)) {
+    db.prepare('INSERT INTO users (id) VALUES (?)').run(OWNER_ID);
+  }
+  const ensure = (table, col, ddl) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all().map((c) => c.name);
+    if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+  };
+  ensure('users', 'username', 'TEXT');
+  ensure('plans', 'source_backlog_id', 'TEXT');
+  ensure('plans', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
+  ensure('backlog_items', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
+  ensure('tasks', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
+  ensure('tasks', 'source_backlog_id', 'TEXT');
+  ensure('accounts', 'user_id', 'TEXT');
+  ensure('suggestions', 'user_id', 'TEXT');
+  // 迁移：旧账号绑定到原 OWNER_ID 数据空间，保留历史数据
+  db.prepare("UPDATE accounts SET user_id = ? WHERE user_id IS NULL OR user_id = ''").run(OWNER_ID);
+  // 迁移：旧建议绑定到其任务所属计划的用户；无法判定的归到 OWNER_ID
+  db.prepare(`UPDATE suggestions SET user_id = (
+    SELECT p.user_id FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = suggestions.task_id
+  ) WHERE user_id IS NULL OR user_id = ''`).run();
+  db.prepare("UPDATE suggestions SET user_id = ? WHERE user_id IS NULL OR user_id = ''").run(OWNER_ID);
+}
+initSchema();
+const TABLES = ['accounts', 'users', 'backlog_items', 'plans', 'ai_analyses', 'tasks', 'reminders', 'logs', 'suggestions', 'sessions'];
+const ENC_FIELDS = {
+  plans: ['title'],
+  tasks: ['title', 'first_step'],
+  backlog_items: ['title', 'notes', 'desired_outcome'],
+  ai_analyses: ['payload'],
+  logs: ['payload'],
+  suggestions: ['content', 'reason']
+};
+function encRow(table, row) {
+  if (!row) return row;
+  const out = { ...row };
+  for (const f of ENC_FIELDS[table] || []) out[f] = vault.enc(out[f]);
+  return out;
+}
+function decRow(table, row) {
+  if (!row) return row;
+  const out = { ...row };
+  for (const f of ENC_FIELDS[table] || []) out[f] = vault.dec(out[f]);
+  return out;
+}
+
+const nowISO = () => new Date().toISOString();
+const pad = (v) => String(v).padStart(2, '0');
+const diffSec = (a, b) => Math.max(0, Math.round((Date.parse(a) - Date.parse(b)) / 1000));
+const addMinutes = (iso, n) => new Date(Date.parse(iso) + n * 60000).toISOString();
+const clockOf = (iso) => {
+  const d = new Date(iso);
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const fmtDur = (s) => {
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = s % 60;
+  return h > 0 ? `${h}:${pad(m)}:${pad(ss)}` : `${pad(m)}:${pad(ss)}`;
+};
+const PRIORITY_OK = ['high', 'normal', 'low'];
+const PRIORITY_NAME = { high: '高', normal: '普通', low: '低' };
+const priorityOf = (v) => (PRIORITY_OK.includes(v) ? v : 'normal');
+
+// ---------- 密码与会话 ----------
+function hashPassword(password) {
+  const salt = randomBytes(16).toString('base64url');
+  const hash = scryptSync(String(password), salt, 64).toString('base64url');
+  return `${salt}$${hash}`;
+}
+function verifyPassword(password, stored) {
+  try {
+    const [salt, hash] = String(stored).split('$');
+    const a = scryptSync(String(password), salt, 64);
+    const b = Buffer.from(hash, 'base64url');
+    return a.length === b.length && timingSafeEqual(a, b);
+  } catch { return false; }
+}
+
+const captchas = new Map();
+function newCaptcha() {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let text = '';
+  for (let i = 0; i < 5; i++) text += chars[randomInt(chars.length)]; // 密码学安全随机
+  const id = randomUUID();
+  captchas.set(id, { text, expires: Date.now() + 3 * 60 * 1000, tries: 0 });
+  // 过期清理 + 数量上限，防止匿名请求塞满内存
+  for (const [k, v] of captchas) if (v.expires < Date.now()) captchas.delete(k);
+  while (captchas.size > 500) captchas.delete(captchas.keys().next().value);
+  const glyphs = [...text].map((c, i) => {
+    const rot = Math.round((Math.random() - 0.5) * 34);
+    const x = 14 + i * 32;
+    const y = 40 + Math.round((Math.random() - 0.5) * 8);
+    const color = ['#1d4ed8', '#b91c1c', '#047857', '#7c3aed'][i % 4];
+    return `<text x="${x}" y="${y}" fill="${color}" font-size="30" font-family="Georgia,serif" font-weight="bold" transform="rotate(${rot} ${x} ${y})">${c}</text>`;
+  }).join('');
+  const lines = Array.from({ length: 4 }, () => {
+    const y = 8 + Math.floor(Math.random() * 48);
+    return `<line x1="0" y1="${y}" x2="176" y2="${y + Math.round((Math.random() - 0.5) * 16)}" stroke="#94a3b8" stroke-width="1.2" opacity="0.6"/>`;
+  }).join('');
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="176" height="56" viewBox="0 0 176 56"><rect width="176" height="56" fill="#f8fafc"/>${lines}${glyphs}</svg>`;
+  return { id, image: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}` };
+}
+function useCaptcha(id, text) {
+  const c = captchas.get(id);
+  if (!c || c.expires < Date.now()) return false;
+  c.tries += 1;
+  // 单个验证码最多尝试 3 次，杜绝离线爆破/OCR 反复试同一个图
+  if (c.tries > 3) { captchas.delete(id); return false; }
+  const ok = String(text || '').trim().toUpperCase() === c.text;
+  if (ok) captchas.delete(id);
+  return ok;
+}
+
+function createSession(userId) {
+  const token = randomBytes(32).toString('base64url'); // 256 bit 熵，不可预测
+  const expires = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at < ?').run(userId, nowISO());
+  db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)').run(token, userId, nowISO(), expires);
+  return token;
+}
+function sessionFromReq(req) {
+  const cookie = req.headers.cookie || '';
+  const token = cookie.split(';').map((s) => s.trim()).find((s) => s.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
+  if (!token || token.length > 128) return null;
+  const row = db.prepare('SELECT user_id, expires_at FROM sessions WHERE token = ?').get(token);
+  if (!row || Date.parse(row.expires_at) < Date.now()) return null;
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
+  return user ? { token, userId: row.user_id, user } : null;
+}
+function setCookie(res, token) {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}`);
+}
+function clearCookie(res) {
+  res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
+}
+// 启动时清理过期会话，避免 session 表无限增长
+db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(nowISO());
+function accountByUsername(username) {
+  return db.prepare('SELECT * FROM accounts WHERE username = ?').get(String(username || '').trim());
+}
+function accountById(id) {
+  return db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
+}
+function authState(req) {
+  const session = sessionFromReq(req);
+  const anyAccount = db.prepare('SELECT count(*) AS n FROM accounts').get().n > 0;
+  return {
+    registered: anyAccount,
+    authenticated: !!session,
+    locked: false,
+    username: session?.user?.username || session?.user?.name || null
+  };
+}
+
+// ---------- 业务辅助 ----------
+const STAGES = [
+  { stage: '预告', offset: -1440, channel: 'in_app' },
+  { stage: '启动', offset: -30, channel: 'in_app' },
+  { stage: '到期', offset: 0, channel: 'system' },
+  { stage: '追踪', offset: 15, channel: 'system' }
+];
+
+function getTask(id) {
+  return decRow('tasks', db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
+}
+// 校验任务是否属于当前用户，防止跨账号访问
+function taskOwnedBy(id, uid) {
+  return !!db.prepare('SELECT 1 FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ? AND p.user_id = ?').get(id, uid);
+}
+function logEvent(taskId, eventType, reason, payload) {
+  const encoded = payload ? vault.enc(JSON.stringify(payload)) : null;
+  db.prepare('INSERT INTO logs (id, task_id, event_type, reason, payload, occurred_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(randomUUID(), taskId, eventType, reason ?? null, encoded, nowISO());
+}
+function createReminders(task) {
+  if (!task.due_at) return;
+  const stmt = db.prepare('INSERT INTO reminders (id, task_id, stage, offset_minutes, trigger_at, channel) VALUES (?, ?, ?, ?, ?, ?)');
+  for (const s of STAGES) {
+    stmt.run(randomUUID(), task.id, s.stage, s.offset, addMinutes(task.due_at, s.offset), s.channel);
+  }
+}
+function reminderCopy(stage, task) {
+  const title = task.title;
+  const minutes = task.estimate_minutes;
+  if (stage === '预告') return { title: `明天 ${clockOf(task.due_at)} 有安排`, body: `「${title}」预计 ${minutes} 分钟。现在看一眼，明天不慌。`, actions: ['查看计划', '调整时间'] };
+  if (stage === '启动') return { title: '还有 30 分钟开始', body: `「${title}」第一步：${task.first_step || '先打开任务，写下第一行'}。只要 2 分钟。`, actions: ['开始 2 分钟', '推迟 10 分'] };
+  if (stage === '到期') return { title: `现在开始「${title}」？`, body: `预计 ${minutes} 分钟。做完就能划掉今天的一件事。`, actions: ['开始', '拆分', '不做'] };
+  if (stage === '追踪') return { title: `「${title}」卡住了吗？`, body: '选一个原因就好，我们帮你把计划改到能开始。', actions: ['太难', '没头绪', '不重要', '被打断'] };
+  return { title: '今天 3 件事完成 1 件', body: '剩下的要顺延到明天吗？一键重排，不用自己想。', actions: ['一键顺延', '看看明细'] };
+}
+function gentleSummary(t) {
+  const planned = t.estimate_minutes * 60;
+  const focus = t.actual_focus_sec;
+  const paused = t.paused_sec;
+  const due = t.due_at ? Date.parse(t.due_at) : Date.parse(t.run_started_at) + planned * 1000;
+  const finish = t.completed_at ? Date.parse(t.completed_at) : Date.now();
+  const diffMin = Math.round((finish - due) / 60000);
+  const parts = [`「${t.title}」原计划 ${fmtDur(planned)}，你专注了 ${fmtDur(focus)}`];
+  if (t.pause_count > 0) parts.push(`，中间暂停了 ${t.pause_count} 次（约 ${fmtDur(paused)}）`);
+  if (t.delay_count > 0) parts.push(`，把计划往后挪了 ${t.delay_count} 次`);
+  parts.push(`。${clockOf(t.completed_at || nowISO())} 完成`);
+  if (diffMin <= 0) parts.push('，和最初的安排刚刚好。');
+  else if (diffMin <= 10) parts.push(`，比原计划多花了 ${diffMin} 分钟——中途有事很正常，能回来接着做完就很好。`);
+  else if (t.pause_count >= 3 || t.delay_count >= 2) parts.push(`，比原计划多花了 ${diffMin} 分钟。看来原来的安排有点紧，下次我们可以把它拆成两个更小的步骤。`);
+  else parts.push(`，比原计划多花了 ${diffMin} 分钟。每一步都有记录，下次预估会更准。`);
+  return parts.join('');
+}
+
+function taskStarted(t) {
+  return !!t.run_started_at || ['doing', 'done', 'skipped'].includes(t.status);
+}
+function deleteTaskCascade(id) {
+  db.prepare('DELETE FROM reminders WHERE task_id = ?').run(id);
+  db.prepare('DELETE FROM logs WHERE task_id = ?').run(id);
+  db.prepare('DELETE FROM suggestions WHERE task_id = ?').run(id);
+  db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+}
+function deletePlanCascade(id) {
+  const tasks = db.prepare('SELECT id FROM tasks WHERE plan_id = ?').all(id);
+  tasks.forEach((t) => deleteTaskCascade(t.id));
+  db.prepare('DELETE FROM plans WHERE id = ?').run(id);
+}
+
+const URGENCY_NAME = {
+  urgent_important: '紧急且重要', urgent_not_important: '紧急不重要',
+  not_urgent_important: '重要不紧急', not_urgent_not_important: '不紧急不重要'
+};
+const SKILL_RULES = [
+  { keys: ['数据', '分析', '报表', 'excel', 'sql', '统计'], foundation: '数据分析基础', foundationMin: 120, advanced: 'SQL 与可视化进阶', advancedMin: 300, reason: '任务描述包含数据类关键词，基础不牢会让每一步都返工。' },
+  { keys: ['写作', '报告', '复盘', '文档', '文章', '文案'], foundation: '结构化表达', foundationMin: 90, advanced: '长文写作与论证', advancedMin: 240, reason: '表达类任务最常见的卡点是不知道先写什么，结构化模板能直接降低启动难度。' },
+  { keys: ['编程', '开发', '代码', '网站', '小程序', '程序', '系统'], foundation: '版本管理与调试基础', foundationMin: 120, advanced: '工程化与自动化测试', advancedMin: 300, reason: '开发类任务如果不先会调试和版本管理，很容易卡在环境问题而不是任务本身。' },
+  { keys: ['英语', '口语', '听力', '单词', '外语'], foundation: '高频词汇与每日听力', foundationMin: 120, advanced: '场景口语训练', advancedMin: 240, reason: '语言类任务靠集中突击效果差，先建立每日固定输入更容易坚持。' },
+  { keys: ['设计', 'ui', '界面', '画图', '海报', '视觉'], foundation: '设计四原则', foundationMin: 90, advanced: '组件规范与一致性', advancedMin: 240, reason: '设计类任务先补基础原则，能减少反复改稿。' },
+  { keys: ['考试', '备考', '证书', '复习', '刷题'], foundation: '知识框架梳理', foundationMin: 120, advanced: '真题与错题复盘', advancedMin: 300, reason: '备考类任务先有框架再刷题，否则错题无法归因。' },
+  { keys: ['健身', '运动', '跑步', '减脂', '体能'], foundation: '基础体能与热身', foundationMin: 90, advanced: '训练周期与饮食配合', advancedMin: 240, reason: '运动类任务跳过基础热身最容易中断或受伤。' },
+  { keys: ['演讲', '汇报', '答辩', '表达', '分享'], foundation: '结构化表达', foundationMin: 90, advanced: '演练与反馈闭环', advancedMin: 240, reason: '表达类任务的核心差距在演练次数，不在讲稿字数。' }
+];
+function localAnalyze(item, uid) {
+  const text = `${item.title} ${item.notes || ''} ${item.desired_outcome || ''}`.toLowerCase();
+  const matched = SKILL_RULES.filter((r) => r.keys.some((k) => text.includes(k)));
+  const deep = text.includes('深入') || text.includes('进阶') || text.includes('系统') || text.includes('精通') || item.urgency === 'not_urgent_important';
+  const skills = (matched.length ? matched : [{
+    foundation: '任务拆解与复盘方法', foundationMin: 60, advanced: '领域专项方法', advancedMin: 120,
+    reason: '没有识别到明确领域，先补通用的拆解与复盘方法，比直接上手更稳。'
+  }]).flatMap((r) => {
+    const list = [{ name: r.foundation, level: '基础补充', minutes: r.foundationMin, suggestion: `先用 ${r.foundationMin} 分钟掌握够用的基础，够用就停，不追求系统学完。`, reason: r.reason }];
+    if (deep) list.push({ name: r.advanced, level: '深入学习', minutes: r.advancedMin, suggestion: `完成第一版产出后再投入 ${r.advancedMin} 分钟深入，避免学完才动手。`, reason: '你已经标了深入/长期，或这件事重要不紧急，适合在第一版之后做系统提升。' });
+    return list;
+  });
+  const skillStep = { step: `完成一次「${skills[0].name}」基础练习`, minutes: 25, reason: '把技能补齐也做成一个可完成的小块，而不是模糊地「抽空学」。' };
+  const decomposition = [
+    { step: '定义验收标准和任务边界', minutes: 25, reason: '先定做到什么算完成，避免范围无限扩大。' },
+    { step: '列出需要的资料和工具', minutes: 25, reason: '资料缺失是最常见的启动卡点，先备齐再动手。' },
+    skillStep,
+    { step: '完成第一版核心产出', minutes: 50, reason: '50 分钟是一次专注的舒适上限，超过就再拆一层。' },
+    { step: '自检、交付与记录卡点', minutes: 25, reason: '交付时记下卡点，下一轮建议会更准。' }
+  ];
+  const user = db.prepare('SELECT max_daily_focus, default_estimate FROM users WHERE id = ?').get(uid);
+  const perSlot = user?.default_estimate || 25;
+  const slots = user?.max_daily_focus || 3;
+  const capacity = perSlot * slots;
+  const workMinutes = decomposition.reduce((s, x) => s + x.minutes, 0);
+  const learnMinutes = skills.reduce((s, x) => s + x.minutes, 0);
+  const total = workMinutes + learnMinutes;
+  const workingDays = Math.max(1, Math.ceil(total / capacity));
+  const buffer = item.urgency === 'urgent_important' ? 1 : item.urgency === 'not_urgent_important' ? 1 : 2;
+  const days = workingDays + buffer;
+  const cycle = { days, label: days <= 7 ? `${days} 天` : `${Math.ceil(days / 7)} 周左右`, reason: `按每天最多 ${slots} 个重点、每项 ${perSlot} 分钟（约 ${capacity} 分钟/天）计算：执行 ${workMinutes} 分钟 + 技能补齐 ${learnMinutes} 分钟 = ${total} 分钟，需要 ${workingDays} 天，再加 ${buffer} 天缓冲应对打断。` };
+  const warnings = {
+    urgent_important: ['紧急且重要，建议今天就启动第一步，不要等状态好。'],
+    urgent_not_important: ['紧急但不重要，建议只做到够用，或直接转交给别人。'],
+    not_urgent_important: ['重要但不紧急，建议固定每周投入，否则容易拖成紧急。'],
+    not_urgent_not_important: ['不紧急也不重要，建议先放着，或者干脆放弃——放下也是计划的一部分。']
+  }[item.urgency] || [];
+  return {
+    provider: 'local',
+    payload: {
+      summary: `「${item.title}」拆成 ${decomposition.length} 步，预计 ${cycle.label}完成；建议先补 ${skills[0].name}。`,
+      urgency_name: URGENCY_NAME[item.urgency] || item.urgency,
+      priority_name: PRIORITY_NAME[item.priority] || '普通',
+      decomposition, cycle, skills, warnings,
+      questions: ['你希望最终的交付物长什么样？', '每周大概能稳定投入多少时间？']
+    }
+  };
+}
+// 模型输出必须带理由，否则不展示（延续最初「无理由不推荐」的设计约束）
+function validateAnalysis(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (!Array.isArray(payload.decomposition) || !payload.decomposition.length) return false;
+  if (!payload.decomposition.every((s) => s && s.step && s.reason)) return false;
+  if (Array.isArray(payload.skills) && payload.skills.some((s) => !s || !s.name || !s.reason)) return false;
+  if (payload.cycle && !payload.cycle.reason) return false;
+  return true;
+}
+const cut = (v, n = 800) => String(v ?? '').slice(0, n);
+async function llmAnalyze(item, cfg) {
+  // 只发送预备计划本身的字段，且逐项截断，避免超长内容外发或拖垮请求
+  const input = {
+    title: cut(item.title, 200), urgency: item.urgency, priority: item.priority,
+    notes: cut(item.notes, 800), desired_outcome: cut(item.desired_outcome, 400)
+  };
+  const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${cfg.apiKey}` },
+    body: JSON.stringify({
+      model: cfg.model,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: '你是计划拆解助手。只输出 JSON，字段为 summary/decomposition/cycle/skills/warnings/questions；decomposition 每项含 step/minutes/reason，skills 每项含 name/level/minutes/suggestion/reason，cycle 含 days/label/reason。每条建议都必须带 reason 字段，理由要引用用户提供的数据。' },
+        { role: 'user', content: JSON.stringify(input) }
+      ]
+    }),
+    signal: AbortSignal.timeout(20000)
+  });
+  if (!res.ok) throw new Error(`模型服务返回 ${res.status}`);
+  const json = await res.json();
+  const payload = JSON.parse(json.choices[0].message.content);
+  if (!validateAnalysis(payload)) throw new Error('模型输出缺少必要字段或理由');
+  return {
+    provider: 'openai', model: cfg.model,
+    payload: {
+      ...payload,
+      urgency_name: URGENCY_NAME[item.urgency] || item.urgency,
+      priority_name: PRIORITY_NAME[item.priority] || '普通',
+      summary: payload.summary || `「${item.title}」的拆解建议`,
+      warnings: Array.isArray(payload.warnings) ? payload.warnings : [],
+      questions: Array.isArray(payload.questions) ? payload.questions : []
+    }
+  };
+}
+async function analyzeBacklog(rawItem, uid) {
+  const item = decRow('backlog_items', rawItem);
+  const cfg = aiConfig();
+  let result;
+  if (cfg.enabled) {
+    try { result = await llmAnalyze(item, cfg); }
+    catch (err) {
+      // 失败自动回落本地规则，并在卡片里标注，绝不伪装成模型输出
+      result = localAnalyze(item, uid);
+      result.provider = 'local-fallback';
+      result.fallbackReason = publicError(err, '模型暂不可用');
+      result.payload.warnings.push('这次由本地规则给出建议：模型暂不可用，内容仍然可用。');
+    }
+  } else result = localAnalyze(item, uid);
+  db.prepare('INSERT INTO ai_analyses (id, backlog_id, provider, payload) VALUES (?, ?, ?, ?)')
+    .run(randomUUID(), item.id, result.provider, vault.enc(JSON.stringify(result.payload)));
+  db.prepare("UPDATE backlog_items SET status = 'analyzed' WHERE id = ?").run(item.id);
+  return result;
+}
+function listBacklog(uid) {
+  return db.prepare('SELECT * FROM backlog_items WHERE user_id = ? ORDER BY created_at DESC').all(uid).map((raw) => {
+    const b = decRow('backlog_items', raw);
+    const a = db.prepare('SELECT provider, payload FROM ai_analyses WHERE backlog_id = ? ORDER BY created_at DESC LIMIT 1').get(b.id);
+    return { ...b, analysis: a ? { provider: a.provider, ...JSON.parse(vault.dec(a.payload)) } : null };
+  });
+}
+function suggestionsFor(uid) {
+  return db.prepare('SELECT * FROM suggestions WHERE user_id = ? ORDER BY created_at DESC').all(uid).map((s) => decRow('suggestions', s));
+}
+function refreshSuggestions(uid) {
+  const plans = db.prepare("SELECT id, type, target_date FROM plans WHERE user_id = ? AND status = 'active'").all(uid);
+  const todayPlans = plans.filter((p) => p.type === 'day');
+  const add = (taskId, kind, content, reason, minutes) => {
+    const exists = db.prepare('SELECT id FROM suggestions WHERE user_id = ? AND task_id IS ? AND kind = ? AND accepted IS NULL').get(uid, taskId ?? null, kind);
+    if (exists) return;
+    db.prepare('INSERT INTO suggestions (id, user_id, task_id, kind, content, reason, estimated_minutes) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(randomUUID(), uid, taskId ?? null, kind, vault.enc(content), vault.enc(reason), minutes ?? null);
+  };
+  for (const plan of todayPlans) {
+    const tasks = db.prepare("SELECT id, title, estimate_minutes FROM tasks WHERE plan_id = ? AND status != 'skipped'").all(plan.id).map((t) => ({ ...t, title: vault.dec(t.title) }));
+    if (tasks.length > 3) add(null, 'limit', '今天只保留 3 件必做，其余移到待办池', `今天排了 ${tasks.length} 件，超过每日重点上限；计划越满越容易整体拖延。`, null);
+    for (const t of tasks) {
+      if (t.estimate_minutes > 60) add(t.id, 'split', `把「${t.title}」拆成 2 个 25 分钟的小步骤`, `单个任务预估 ${t.estimate_minutes} 分钟，超过一次专注的舒适区间。`, 25);
+      const hard = db.prepare("SELECT count(*) AS n FROM logs WHERE task_id = ? AND reason = '太难'").get(t.id).n;
+      if (hard > 0) add(t.id, 'first_step', `给「${t.title}」补一个明确的第一步`, `历史上这个任务被标记为「太难」${hard} 次，缺少第一步是常见卡点。`, 25);
+    }
+  }
+  const slow = db.prepare(`SELECT t.* FROM tasks t JOIN plans p ON p.id = t.plan_id
+    WHERE p.user_id = ? AND t.status = 'done' AND t.completed_at IS NOT NULL AND t.due_at IS NOT NULL`).all(uid);
+  for (const raw of slow) {
+    const t = decRow('tasks', raw);
+    const diffMin = Math.round((Date.parse(t.completed_at) - Date.parse(t.due_at)) / 60000);
+    if (diffMin > 15) add(t.id, 'estimate', `下次把「${t.title}」预估为 ${Math.ceil(t.estimate_minutes * 1.5)} 分钟`, `这次比原计划多花了 ${diffMin} 分钟，原预估偏乐观。`, Math.ceil(t.estimate_minutes * 1.5));
+  }
+  return suggestionsFor(uid);
+}
+function bootstrap(uid) {
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+  const plans = db.prepare('SELECT * FROM plans WHERE user_id = ? ORDER BY target_date DESC, created_at DESC').all(uid);
+  const withTasks = plans.map((raw) => {
+    const p = decRow('plans', raw);
+    return {
+      ...p,
+      tasks: db.prepare('SELECT * FROM tasks WHERE plan_id = ? ORDER BY sort_order, created_at').all(p.id).map((t) => decRow('tasks', t))
+    };
+  });
+  return { user, plans: withTasks, suggestions: suggestionsFor(uid), backlog: listBacklog(uid) };
+}
+function send(res, status, body, type = 'application/json; charset=utf-8') {
+  res.writeHead(status, { 'Content-Type': type });
+  if (Buffer.isBuffer(body)) return res.end(body);
+  res.end(typeof body === 'string' ? body : JSON.stringify(body));
+}
+function readBody(req) {
+  const raw = req._text || '';
+  if (raw.length > MAX_BODY_BYTES) throw new Error('OVERSIZE_BODY');
+  if (!raw) return {};
+  try { return JSON.parse(raw); } catch { return {}; }
+}
+
+const stamp = () => {
+  const d = new Date();
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+};
+const KEEP_BACKUPS = 10;
+const BACKUP_RE = /^plan-\d{8}-\d{6}(?:-\d+)?\.db$/;
+let dirty = false;
+// 云端版备份：快照存 DO 内 snapshots 表，按账号隔离；内容用主密钥整体加密。
+function snapshotTables(uid) {
+  const tables = {};
+  for (const t of DATA_TABLES) tables[t] = db.prepare(EXPORT_SCOPES[t]).all(uid);
+  return tables;
+}
+function runBackup(uid) {
+  let name = `plan-${stamp()}.db`;
+  let seq = 1;
+  while (db.prepare('SELECT 1 FROM snapshots WHERE name = ?').get(name)) name = `plan-${stamp()}-${seq++}.db`;
+  const payload = vault.enc(JSON.stringify(snapshotTables(uid)));
+  db.prepare('INSERT INTO snapshots (name, user_id, created_at, payload) VALUES (?, ?, ?, ?)').run(name, uid, nowISO(), payload);
+  const all = db.prepare('SELECT name FROM snapshots WHERE user_id = ? ORDER BY created_at, name').all(uid);
+  while (all.length > KEEP_BACKUPS) {
+    const old = all.shift();
+    db.prepare('DELETE FROM snapshots WHERE name = ?').run(old.name);
+  }
+  dirty = false;
+  return name;
+}
+function listBackups(uid) {
+  return db.prepare('SELECT name, created_at, payload FROM snapshots WHERE user_id = ? ORDER BY created_at DESC, name DESC').all(uid)
+    .map((r) => ({ name: r.name, size: String(r.payload || '').length, createdAt: r.created_at }));
+}
+function scheduleBackup() { dirty = true; }
+// 写操作后自动快照：距上次快照满 60 秒才真正落一份，避免每次写都全量序列化。
+function maybeAutoBackup(uid) {
+  if (!dirty || !uid) return;
+  const last = db.prepare('SELECT created_at FROM snapshots WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').get(uid);
+  if (last && Date.now() - Date.parse(last.created_at) < 60000) return;
+  try { runBackup(uid); } catch (err) { console.error('自动快照失败：', err.message); }
+}
+
+// 导出/导入只覆盖当前账号的数据空间，绝不携带账号凭证，避免跨账号泄露
+const DATA_TABLES = ['backlog_items', 'plans', 'ai_analyses', 'tasks', 'reminders', 'logs', 'suggestions'];
+// 每张表的「属于某个账号」的查询，导出与按账号恢复共用，确保永不跨账号取数
+const EXPORT_SCOPES = {
+  plans: 'SELECT * FROM plans WHERE user_id = ?',
+  backlog_items: 'SELECT * FROM backlog_items WHERE user_id = ?',
+  suggestions: 'SELECT * FROM suggestions WHERE user_id = ?',
+  ai_analyses: 'SELECT a.* FROM ai_analyses a JOIN backlog_items b ON b.id = a.backlog_id WHERE b.user_id = ?',
+  tasks: 'SELECT x.* FROM tasks x JOIN plans p ON p.id = x.plan_id WHERE p.user_id = ?',
+  reminders: 'SELECT x.* FROM reminders x JOIN tasks t2 ON t2.id = x.task_id JOIN plans p ON p.id = t2.plan_id WHERE p.user_id = ?',
+  logs: 'SELECT x.* FROM logs x JOIN tasks t2 ON t2.id = x.task_id JOIN plans p ON p.id = t2.plan_id WHERE p.user_id = ?'
+};
+function exportBundle(password, uid) {
+  const payload = { app: 'plan-timer', version: 2, exportedAt: nowISO(), tables: {} };
+  for (const t of DATA_TABLES) payload.tables[t] = db.prepare(EXPORT_SCOPES[t]).all(uid).map((row) => decRow(t, row));
+  return { blob: vault.encryptBlob(JSON.stringify(payload), password), exportedAt: payload.exportedAt };
+}
+// 只写入当前账号的数据空间：顶层表强制绑定 uid，关联表靠外键 ID 归属
+function applyTables(tables, uid, mode) {
+  const replace = mode === 'replace';
+  const counts = {};
+  db.exec('BEGIN');
+  try {
+    if (replace) {
+      db.prepare('DELETE FROM suggestions WHERE user_id = ?').run(uid);
+      db.prepare(`DELETE FROM logs WHERE task_id IN (SELECT t.id FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE p.user_id=?)`).run(uid);
+      db.prepare(`DELETE FROM reminders WHERE task_id IN (SELECT t.id FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE p.user_id=?)`).run(uid);
+      db.prepare(`DELETE FROM tasks WHERE plan_id IN (SELECT id FROM plans WHERE user_id=?)`).run(uid);
+      db.prepare('DELETE FROM ai_analyses WHERE backlog_id IN (SELECT id FROM backlog_items WHERE user_id=?)').run(uid);
+      db.prepare('DELETE FROM plans WHERE user_id = ?').run(uid);
+      db.prepare('DELETE FROM backlog_items WHERE user_id = ?').run(uid);
+    }
+    for (const t of DATA_TABLES) {
+      const rows = Array.isArray(tables?.[t]) ? tables[t] : [];
+      counts[t] = rows.length;
+      if (!rows.length) continue;
+      const cols = db.prepare(`PRAGMA table_info(${t})`).all().map((c) => c.name);
+      const use = cols.filter((c) => rows.some((r) => Object.prototype.hasOwnProperty.call(r, c)));
+      const forceUser = cols.includes('user_id');
+      const useWithUser = forceUser && !use.includes('user_id') ? [...use, 'user_id'] : use;
+      if (!useWithUser.length) continue;
+      const stmt = db.prepare(`INSERT ${replace ? '' : 'OR REPLACE '}INTO ${t} (${useWithUser.join(',')}) VALUES (${useWithUser.map(() => '?').join(',')})`);
+      for (const row of rows) {
+        const safe = encRow(t, row);
+        stmt.run(...useWithUser.map((c) => (c === 'user_id' ? uid : (safe[c] ?? null))));
+      }
+    }
+    db.exec('COMMIT');
+  } catch (err) { db.exec('ROLLBACK'); throw err; }
+  return counts;
+}
+function importBundle(blob, password, mode, uid) {
+  if (!blob || typeof blob !== 'object') throw new Error('备份内容不是本应用的数据');
+  const data = JSON.parse(vault.decryptBlob(blob, password));
+  if (data.app !== 'plan-timer' || !data.tables) throw new Error('备份内容不是本应用的数据');
+  const counts = applyTables(data.tables, uid, mode);
+  scheduleBackup('import');
+  return counts;
+}
+// 恢复只作用于当前账号：从该账号自己的快照取数据再替换，绝不触碰其他账号。
+function restoreBackupFile(name, uid) {
+  if (!BACKUP_RE.test(String(name || ''))) throw new Error('备份文件名不合法');
+  const snap = db.prepare('SELECT payload FROM snapshots WHERE name = ? AND user_id = ?').get(name, uid);
+  if (!snap) throw new Error('该备份不存在');
+  const tables = JSON.parse(vault.dec(snap.payload));
+  runBackup(uid); // 恢复前先留一份当前状态
+  applyTables(tables, uid, 'replace');
+  return { ok: true, restored: name, scope: 'current-account' };
+}
+
+const PUBLIC_API = new Set(['/api/auth/state', '/api/captcha', '/api/auth/register', '/api/auth/login']);
+
+async function handle(req, res) {
+  const ip = normalizeIp(req.socket?.remoteAddress);
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); }
+  catch { return send(res, 400, { error: '请求无效' }); }
+  const p = url.pathname;
+  const method = req.method;
+  applySecurityHeaders(res, p.startsWith('/api/'));
+
+  // 1) 主机头白名单：阻断 DNS rebinding / 任意 Host 探测
+  if (!hostGate.hostOk(req.headers.host)) {
+    audit('BAD_HOST', ip, `host=${String(req.headers.host || '').slice(0, 80)}`);
+    return send(res, 403, { error: '不允许的访问地址' });
+  }
+  // 2) 同源校验：配合 SameSite=Strict 阻断 CSRF
+  if (method !== 'GET' && method !== 'HEAD' && !hostGate.originOk(req.headers.origin, req.headers.host)) {
+    audit('BAD_ORIGIN', ip);
+    return send(res, 403, { error: '跨站请求被拒绝' });
+  }
+  // 3) 全局限流兜底
+  const g = limiters.global.check(ip);
+  if (!g.ok) {
+    audit('RATE_LIMIT', ip, 'global');
+    return send(res, 429, { error: '请求过于频繁，请稍后再试', retryAfter: g.retryAfter });
+  }
+
+  // 公开接口
+  if (method === 'GET' && p === '/api/auth/state') return send(res, 200, authState(req));
+  if (method === 'GET' && p === '/api/captcha') {
+    const c = limiters.captcha.check(ip);
+    if (!c.ok) { audit('RATE_LIMIT', ip, 'captcha'); return send(res, 429, { error: '验证码获取太频繁，请稍后再试' }); }
+    return send(res, 200, newCaptcha());
+  }
+  if (method === 'GET' && p === '/api/ai/status') {
+    const cfg = aiConfig();
+    return send(res, 200, {
+      enabled: cfg.enabled, provider: cfg.enabled ? 'openai' : 'local',
+      model: cfg.enabled ? cfg.model : null, configuredBy: cfg.source,
+      notice: cfg.enabled
+        ? '已启用大模型分析：点击「分析建议」时，该预备计划的标题与备注会发送给你配置的模型服务。'
+        : '当前为本地规则分析，你的内容不会发送到任何外部服务。'
+    });
+  }
+
+  if (method === 'POST' && p === '/api/auth/register') {
+    const r = limiters.register.check(ip);
+    if (!r.ok) { audit('RATE_LIMIT', ip, 'register'); return send(res, 429, { error: '注册太频繁，请稍后再试' }); }
+    const b = await readBody(req);
+    const username = String(b.username || '').trim();
+    const password = String(b.password || '');
+    if (username.length < 2 || username.length > 40 || /[\r\n<>\"'&]/.test(username)) {
+      return send(res, 400, { error: '账号名需为 2–40 个字符，且不能包含特殊符号' });
+    }
+    if (password.length < 8 || password.length > 128) return send(res, 400, { error: '密码需为 8–128 位' });
+    if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
+    if (accountByUsername(username)) return send(res, 409, { error: '这个账号名已被使用，请换一个或直接登录' });
+    // 每个账号创建独立的数据空间（user），彼此隔离
+    const userId = randomUUID();
+    db.prepare('INSERT INTO users (id, username, name) VALUES (?, ?, ?)').run(userId, username, username);
+    db.prepare('INSERT INTO accounts (id, username, password_hash, user_id) VALUES (?, ?, ?, ?)')
+      .run(randomUUID(), username, hashPassword(password), userId);
+    const token = createSession(userId);
+    setCookie(res, token);
+    audit('REGISTER', ip, `user=${username}`);
+    scheduleBackup('register');
+    return send(res, 200, { ok: true, username, userId });
+  }
+
+  if (method === 'POST' && p === '/api/auth/login') {
+    const l = limiters.login.check(ip);
+    if (!l.ok) { audit('RATE_LIMIT', ip, 'login'); return send(res, 429, { error: '尝试次数过多，请稍后再试' }); }
+    const b = await readBody(req);
+    const username = String(b.username || '').trim();
+    const failKey = `u:${username.toLowerCase()}`;
+    if (loginLocked(failKey)) {
+      audit('LOCKED', ip, `user=${username}`);
+      return send(res, 429, { error: '尝试次数过多，账号已临时锁定，请 15 分钟后再试' });
+    }
+    if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
+    const acc = accountByUsername(username);
+    const pwd = String(b.password || '');
+    // 统一文案 + 一致的校验路径，避免通过响应差异枚举账号名；超长输入直接拒绝，防止 scrypt 被用作 CPU 耗尽攻击
+    const ok = pwd.length <= 128 && acc?.password_hash && verifyPassword(pwd, acc.password_hash);
+    if (!ok) {
+      const n = noteLoginFail(failKey);
+      audit('LOGIN_FAIL', ip, `user=${username} count=${n}`);
+      return send(res, 401, { error: '账号或密码不正确' });
+    }
+    clearLoginFail(failKey);
+    const token = createSession(acc.user_id);
+    setCookie(res, token);
+    audit('LOGIN_OK', ip, `user=${username}`);
+    return send(res, 200, { ok: true, username: acc.username });
+  }
+
+  // 以下接口需要登录
+  const session = sessionFromReq(req);
+  if (p.startsWith('/api/') && !PUBLIC_API.has(p)) {
+    if (!session) return send(res, 401, { error: '请先登录', needLogin: true });
+  }
+
+  if (method === 'POST' && p === '/api/auth/logout') {
+    if (session) db.prepare('DELETE FROM sessions WHERE token = ?').run(session.token);
+    clearCookie(res);
+    return send(res, 200, { ok: true });
+  }
+  if (method === 'GET' && p === '/api/account') {
+    const acc = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(session.userId);
+    return send(res, 200, { username: acc?.username || session.user?.username || '', hasPassword: true });
+  }
+  if (method === 'POST' && p === '/api/account/password') {
+    const b = await readBody(req);
+    const acc = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(session.userId);
+    if (!acc) return send(res, 400, { error: '账号不存在' });
+    const oldPwd = String(b.oldPassword || '');
+    const newPwd = String(b.newPassword || '');
+    if (newPwd.length < 8 || newPwd.length > 128) return send(res, 400, { error: '新密码需为 8–128 位' });
+    if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
+    if (oldPwd.length > 128 || !verifyPassword(oldPwd, acc.password_hash)) return send(res, 400, { error: '当前密码不正确' });
+    db.prepare('UPDATE accounts SET password_hash = ? WHERE id = ?').run(hashPassword(newPwd), acc.id);
+    // 改密后让该账号的其他设备会话全部失效，只保留当前这一台
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(session.userId, session.token);
+    clearLoginFail(`u:${String(acc.username).toLowerCase()}`);
+    audit('PASSWORD_CHANGE', ip, `user=${acc.username}`);
+    scheduleBackup('password');
+    return send(res, 200, { ok: true });
+  }
+
+  // 需要登录的接口已在上方拦截；此处 session 必然存在，用可选链兜底防止异常请求导致进程崩溃
+  const uid = session?.userId || null;
+  lastUid = uid;
+  // 云端快照按账号隔离，不再区分本机/局域网
+  const HEAVY_API = new Set(['/api/backup', '/api/restore', '/api/export', '/api/import', '/api/suggestions/refresh']);
+  if (HEAVY_API.has(p)) {
+    const h = limiters.heavy.check(ip);
+    if (!h.ok) { audit('RATE_LIMIT', ip, 'heavy'); return send(res, 429, { error: '操作太频繁，请稍后再试' }); }
+  }
+  if (method === 'GET' && p === '/api/status') return send(res, 200, { locked: false, hasPassword: true });
+  if (method === 'GET' && p === '/api/bootstrap') return send(res, 200, bootstrap(uid));
+
+  if (method === 'POST' && p === '/api/plans') {
+    const b = await readBody(req);
+    const id = randomUUID();
+    db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, parent_id, source_backlog_id, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, uid, b.type || 'day', vault.enc(b.title || '未命名计划'), b.targetDate || new Date().toISOString().slice(0, 10), b.parentId || null, b.sourceBacklogId || null, priorityOf(b.priority));
+    scheduleBackup('plan');
+    return send(res, 201, { id });
+  }
+
+  const planAction = p.match(/^\/api\/plans\/([^/]+)\/(void|delete)$/);
+  if (method === 'POST' && planAction) {
+    const [, id, action] = planAction;
+    const plan = db.prepare('SELECT * FROM plans WHERE id = ? AND user_id = ?').get(id, uid);
+    if (!plan) return send(res, 404, { error: '计划不存在' });
+    if (action === 'delete') {
+      const executed = db.prepare("SELECT count(*) AS n FROM tasks WHERE plan_id = ? AND (run_started_at IS NOT NULL OR status IN ('doing','done','skipped'))").get(id).n;
+      if (executed > 0) return send(res, 400, { error: '这个计划已经有执行记录，不能删除；请用「作废」保留记录' });
+      deletePlanCascade(id);
+      scheduleBackup('plan-delete');
+      return send(res, 200, { ok: true });
+    }
+    db.prepare("UPDATE plans SET status = 'voided' WHERE id = ?").run(id);
+    db.prepare("UPDATE tasks SET status = 'voided', run_active_since = NULL WHERE plan_id = ? AND status NOT IN ('done')").run(id);
+    db.prepare("UPDATE reminders SET status = 'cancelled' WHERE task_id IN (SELECT id FROM tasks WHERE plan_id = ?) AND status = 'scheduled'").run(id);
+    scheduleBackup('plan-void');
+    return send(res, 200, { ok: true });
+  }
+
+  if (method === 'POST' && p === '/api/tasks') {
+    const b = await readBody(req);
+    const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(b.planId, uid);
+    if (!plan) return send(res, 400, { error: '所属计划不存在' });
+    const id = randomUUID();
+    const due = b.dueAt ? new Date(b.dueAt).toISOString() : null;
+    const scheduled = b.scheduledAt ? new Date(b.scheduledAt).toISOString() : due;
+    const estimate = Number(b.estimateMinutes) || 25;
+    db.prepare('INSERT INTO tasks (id, plan_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, b.planId, b.parentTaskId || null, b.sourceBacklogId || null, vault.enc(b.title || '未命名任务'), b.firstStep ? vault.enc(b.firstStep) : null, priorityOf(b.priority), estimate, scheduled, due, due, 0);
+    createReminders({ id, due_at: due });
+    logEvent(id, 'created', null, { estimate_minutes: estimate });
+    scheduleBackup('task');
+    return send(res, 201, { id });
+  }
+
+  const taskAction = p.match(/^\/api\/tasks\/([^/]+)\/(start|pause|resume|delay|complete|void|delete)$/);
+  if (method === 'POST' && taskAction) {
+    const [, id, action] = taskAction;
+    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
+    const t = getTask(id);
+    if (!t) return send(res, 404, { error: 'task not found' });
+    if (action === 'delete') {
+      if (taskStarted(t)) return send(res, 400, { error: '任务已有执行记录，不能删除；请用「作废」保留记录' });
+      deleteTaskCascade(id);
+      scheduleBackup('task-delete');
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'void') {
+      db.prepare("UPDATE tasks SET status = 'voided', run_active_since = NULL WHERE id = ?").run(id);
+      db.prepare("UPDATE reminders SET status = 'cancelled' WHERE task_id = ? AND status = 'scheduled'").run(id);
+      logEvent(id, 'voided', null, null);
+      scheduleBackup('task-void');
+      return send(res, 200, { ok: true });
+    }
+    const ts = nowISO();
+    if (action === 'start') {
+      if (t.status !== 'todo') return send(res, 400, { error: 'task already started' });
+      db.prepare("UPDATE tasks SET status = 'doing', run_started_at = ?, run_active_since = ? WHERE id = ?").run(ts, ts, id);
+      logEvent(id, 'started', null, null);
+      scheduleBackup('task-action');
+      return send(res, 200, getTask(id));
+    }
+    if (action === 'pause') {
+      if (t.status !== 'doing' || !t.run_active_since) return send(res, 400, { error: 'task is not running' });
+      const delta = diffSec(ts, t.run_active_since);
+      db.prepare('UPDATE tasks SET actual_focus_sec = actual_focus_sec + ?, run_active_since = NULL, pause_count = pause_count + 1 WHERE id = ?').run(delta, id);
+      logEvent(id, 'paused', null, { seconds: delta });
+      scheduleBackup('task-action');
+      return send(res, 200, getTask(id));
+    }
+    if (action === 'resume') {
+      if (t.status !== 'doing' || t.run_active_since) return send(res, 400, { error: 'task is not paused' });
+      db.prepare('UPDATE tasks SET run_active_since = ? WHERE id = ?').run(ts, id);
+      logEvent(id, 'resumed', null, null);
+      scheduleBackup('task-action');
+      return send(res, 200, getTask(id));
+    }
+    if (action === 'delay') {
+      if (t.status === 'todo' || t.status === 'done') return send(res, 400, { error: 'task cannot be delayed' });
+      const base = t.adjusted_due_at || t.due_at || ts;
+      const next = addMinutes(base, 10);
+      db.prepare('UPDATE tasks SET adjusted_due_at = ?, delay_count = delay_count + 1 WHERE id = ?').run(next, id);
+      logEvent(id, 'delayed', null, { minutes: 10, adjusted_due_at: next });
+      scheduleBackup('task-action');
+      return send(res, 200, getTask(id));
+    }
+    if (action === 'complete') {
+      if (t.status === 'done') return send(res, 400, { error: 'task already completed' });
+      let focus = t.actual_focus_sec;
+      if (t.run_active_since) focus += diffSec(ts, t.run_active_since);
+      const wall = t.run_started_at ? diffSec(ts, t.run_started_at) : 0;
+      const paused = Math.max(0, wall - focus);
+      db.prepare("UPDATE tasks SET status = 'done', actual_focus_sec = ?, paused_sec = ?, run_active_since = NULL, completed_at = ? WHERE id = ?").run(focus, paused, ts, id);
+      logEvent(id, 'completed', null, { focus_sec: focus, paused_sec: paused });
+      const done = getTask(id);
+      scheduleBackup('task-complete');
+      return send(res, 200, { task: done, summary: gentleSummary(done) });
+    }
+  }
+
+  if (method === 'POST' && p.startsWith('/api/tasks/') && p.endsWith('/reason')) {
+    const id = p.split('/')[3];
+    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
+    const b = await readBody(req);
+    const t = getTask(id);
+    if (!t) return send(res, 404, { error: 'task not found' });
+    const reason = ['太难', '没头绪', '不重要', '被打断'].includes(b.reason) ? b.reason : '被打断';
+    logEvent(id, 'reason', reason, null);
+    if (reason === '不重要') {
+      db.prepare("UPDATE tasks SET status = 'skipped' WHERE id = ?").run(id);
+      db.prepare("UPDATE reminders SET status = 'cancelled' WHERE task_id = ? AND status = 'scheduled'").run(id);
+    }
+    return send(res, 200, { ok: true, reason, status: getTask(id).status });
+  }
+
+  if (method === 'GET' && p.startsWith('/api/tasks/') && p.endsWith('/logs')) {
+    const id = p.split('/')[3];
+    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
+    return send(res, 200, db.prepare('SELECT * FROM logs WHERE task_id = ? ORDER BY occurred_at').all(id).map((l) => decRow('logs', l)));
+  }
+
+  if (method === 'GET' && p === '/api/reminders') {
+    const rows = db.prepare(`SELECT r.* FROM reminders r
+      JOIN tasks t ON t.id = r.task_id JOIN plans pl ON pl.id = t.plan_id
+      WHERE pl.user_id = ? ORDER BY r.trigger_at`).all(uid);
+    const list = rows.map((r) => {
+      const t = getTask(r.task_id);
+      return { ...r, task: t ? { id: t.id, title: t.title } : null, copy: t ? reminderCopy(r.stage, t) : null };
+    });
+    const done = db.prepare(`SELECT count(*) AS n FROM tasks t JOIN plans pl ON pl.id = t.plan_id
+      WHERE pl.user_id = ? AND t.status = 'done'`).get(uid).n;
+    list.push({ stage: '日终', offset: null, trigger_at: null, channel: 'in_app', copy: reminderCopy('日终', {}), done });
+    return send(res, 200, list);
+  }
+
+  if (method === 'GET' && p === '/api/backlog') return send(res, 200, listBacklog(uid));
+
+  if (method === 'POST' && p === '/api/backlog') {
+    const b = await readBody(req);
+    const id = randomUUID();
+    const allowed = ['urgent_important', 'urgent_not_important', 'not_urgent_important', 'not_urgent_not_important'];
+    db.prepare('INSERT INTO backlog_items (id, user_id, title, urgency, priority, notes, desired_outcome) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, uid, vault.enc(b.title || '未命名预备计划'), allowed.includes(b.urgency) ? b.urgency : 'not_urgent_important', priorityOf(b.priority), b.notes ? vault.enc(b.notes) : null, b.desiredOutcome ? vault.enc(b.desiredOutcome) : null);
+    scheduleBackup('backlog');
+    return send(res, 201, { id });
+  }
+
+  const backlogMatch = p.match(/^\/api\/backlog\/([^/]+)\/(analyze|promote|drop|delete|to-task)$/);
+  if (method === 'POST' && backlogMatch) {
+    const [, id, action] = backlogMatch;
+    const item = db.prepare('SELECT * FROM backlog_items WHERE id = ? AND user_id = ?').get(id, uid);
+    if (!item) return send(res, 404, { error: 'backlog item not found' });
+
+    if (action === 'delete') {
+      db.prepare('DELETE FROM ai_analyses WHERE backlog_id = ?').run(id);
+      db.prepare('DELETE FROM backlog_items WHERE id = ?').run(id);
+      scheduleBackup('backlog-delete');
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'drop') {
+      db.prepare("UPDATE backlog_items SET status = 'dropped' WHERE id = ?").run(id);
+      scheduleBackup('backlog-drop');
+      return send(res, 200, { ok: true });
+    }
+    if (action === 'analyze') {
+      const h = limiters.heavy.check(ip);
+      if (!h.ok) { audit('RATE_LIMIT', ip, 'analyze'); return send(res, 429, { error: '分析太频繁，请稍后再试' }); }
+      try { return send(res, 200, await analyzeBacklog(item, uid)); }
+      catch (err) { return send(res, 500, { error: publicError(err, '分析失败，请稍后重试') }); }
+    }
+    if (action === 'to-task') {
+      const b = await readBody(req);
+      const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(b.planId, uid);
+      if (!plan) return send(res, 400, { error: '请选择要加入的执行计划' });
+      const taskId = randomUUID();
+      const title = vault.dec(item.title);
+      db.prepare('INSERT INTO tasks (id, plan_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(taskId, b.planId, id, item.title, item.title, item.priority, 25, 0);
+      logEvent(taskId, 'created', null, { source: 'backlog', title });
+      db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
+      scheduleBackup('backlog-to-task');
+      return send(res, 201, { taskId, title });
+    }
+    if (action === 'promote') {
+      const a = db.prepare('SELECT payload FROM ai_analyses WHERE backlog_id = ? ORDER BY created_at DESC LIMIT 1').get(id);
+      if (!a) return send(res, 400, { error: '请先分析，再转为正式计划' });
+      const payload = JSON.parse(vault.dec(a.payload));
+      const planId = randomUUID();
+      const type = item.urgency === 'urgent_important' ? 'day' : 'week';
+      db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, source_backlog_id, priority) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(planId, uid, type, item.title, new Date().toISOString().slice(0, 10), id, item.priority);
+      const steps = Array.isArray(payload.decomposition) ? payload.decomposition : [];
+      const stmt = db.prepare('INSERT INTO tasks (id, plan_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      steps.forEach((s, i) => {
+        const step = s.step || `步骤 ${i + 1}`;
+        stmt.run(randomUUID(), planId, id, vault.enc(step), vault.enc(s.step || ''), item.priority, Number(s.minutes) || 25, i);
+      });
+      db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
+      scheduleBackup('backlog-promote');
+      return send(res, 201, { planId, tasks: steps.length });
+    }
+  }
+
+  if (method === 'GET' && p === '/api/backups') return send(res, 200, listBackups(uid));
+  if (method === 'POST' && p === '/api/backup') {
+    try { return send(res, 200, { ok: true, name: runBackup(uid) }); }
+    catch (err) { return send(res, 500, { error: publicError(err, '备份失败，请稍后重试') }); }
+  }
+  if (method === 'POST' && p === '/api/restore') {
+    const b = await readBody(req);
+    try {
+      const r = restoreBackupFile(b.name, uid);
+      audit('RESTORE', ip, `name=${b.name}`);
+      return send(res, 200, r);
+    } catch (err) {
+      // 文件名/存在性这类校验错误可以告知，内部异常一律脱敏
+      const msg = /不合法|不存在|不包含当前账号/.test(err.message) ? err.message : publicError(err, '恢复失败，请稍后重试');
+      return send(res, 400, { error: msg });
+    }
+  }
+  if (method === 'POST' && p === '/api/export') {
+    const b = await readBody(req);
+    try { return send(res, 200, exportBundle(b.password, uid)); }
+    catch (err) { return send(res, 400, { error: /密码/.test(err.message) ? err.message : publicError(err, '导出失败，请稍后重试') }); }
+  }
+  if (method === 'POST' && p === '/api/import') {
+    const b = await readBody(req);
+    try { return send(res, 200, { ok: true, counts: importBundle(b.blob, b.password, b.mode, uid) }); }
+    catch (err) { return send(res, 400, { error: /密码|备份内容|不是有效/.test(err.message) ? err.message : publicError(err, '导入失败，请稍后重试') }); }
+  }
+  if (method === 'POST' && p === '/api/suggestions/refresh') return send(res, 200, refreshSuggestions(uid));
+  if (method === 'POST' && p.startsWith('/api/suggestions/') && p.endsWith('/accept')) {
+    const id = p.split('/')[3];
+    db.prepare('UPDATE suggestions SET accepted = 1 WHERE id = ? AND user_id = ?').run(id, uid);
+    return send(res, 200, { ok: true });
+  }
+
+  return send(res, 404, { error: 'not found' });
+}
+  // Web 标准 Request -> 原 handle(req, res) 的适配器；统一异常兜底与安全头。
+  async function handleRequest(request) {
+    const res = new ResAdapter();
+    let url;
+    try { url = new URL(request.url); }
+    catch { return new Response(JSON.stringify({ error: '请求无效' }), { status: 400, headers: { 'Content-Type': 'application/json' } }); }
+    const ip = normalizeIp(request.headers.get('x-pt-ip') || '');
+    const host = request.headers.get('x-pt-host') || url.host;
+    const req = {
+      url: url.pathname + url.search,
+      method: request.method,
+      headers: {
+        host,
+        origin: request.headers.get('x-pt-origin') || undefined,
+        cookie: request.headers.get('cookie') || ''
+      },
+      socket: { remoteAddress: ip },
+      _text: request.method === 'GET' || request.method === 'HEAD' ? '' : await request.text()
+    };
+    try { await handle(req, res); }
+    catch (err) {
+      if (err?.message === 'OVERSIZE_BODY') {
+        audit('OVERSIZE_BODY', ip);
+        if (!res.headersSent) send(res, 413, { error: '请求内容过大' });
+      } else {
+        console.error('[未处理异常]', err);
+        if (!res.headersSent) send(res, 500, { error: '服务器内部错误' });
+      }
+    }
+    if (lastUid) maybeAutoBackup(lastUid);
+    if (res.headersSent && !res.headers.has('X-Content-Type-Options')) applySecurityHeaders(res, true);
+    else if (res.headersSent) applySecurityHeaders(res, true);
+    return res.toResponse();
+  }
+
+  return { handleRequest };
+}
+
+export class PlanStore extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.store = createStore(ctx, env);
+  }
+  async fetch(request) { return this.store.handleRequest(request); }
+}

@@ -1,90 +1,68 @@
-# React + Vite + Hono + Cloudflare Workers
+# 明序 · 计划台（Cloudflare 版）
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cloudflare/templates/tree/main/vite-react-template)
+面向拖延症人群的反拖延计划工具，现已完整迁移到 **Cloudflare Workers**：一个账号一个数据空间、多设备通过浏览器访问、可安装为 PWA。
 
-This template provides a minimal setup for building a React application with TypeScript and Vite, designed to run on Cloudflare Workers. It features hot module replacement, ESLint integration, and the flexibility of Workers deployments.
+由本地 Node + SQLite 版迁移而来，API 与交互保持一致；原模板的 React + Vite 工程链路保留，前端使用已验证的原生界面资源，后端用 Hono 把请求交给 Durable Object。
 
-![React + TypeScript + Vite + Cloudflare Workers](https://imagedelivery.net/wSMYJvS3Xw-n339CbDyDIA/fc7b4b62-442b-4769-641b-ad4422d74300/public)
+## 功能
 
-<!-- dash-content-start -->
+- 日 / 周 / 月计划 + 详细任务子清单，优先级、删除、作废
+- 五级提醒文案（预告 / 启动 / 到期 / 追踪 / 日终）与倒计时
+- 执行台：开始 / 暂停 / 继续 / 延期 / 完成，记录专注时长与暂停、延期次数，给出温柔的完成汇总
+- 预备计划池：四象限紧急度、AI 或本地规则拆解、完成周期、基础补充与深入学习路径、转正式计划 / 加入已有计划
+- 规则建议引擎（每日重点上限、超时预估、缺少第一步）与「无理由不推荐」约束
+- 账号体系：注册 / 登录 / 验证码 / 改密、会话隔离、失败锁定、按 `user_id` 数据隔离
+- 字段级 AES-256-GCM 加密、scrypt 密码哈希、加密导出 / 导入、自动快照、按账号恢复
+- 大模型建议通道（OpenAI 兼容接口），缺理由或不可用时自动回落本地规则并标注
+- PWA（manifest + Service Worker）、响应式界面、今日概览、折叠式新建表单
+- 安全加固：CSP / nosniff / frame / referrer、Host 与 Origin 白名单、分层限流、审计日志、错误脱敏、超大请求体拦截
 
-🚀 Supercharge your web development with this powerful stack:
+## 架构
 
-- [**React**](https://react.dev/) - A modern UI library for building interactive interfaces
-- [**Vite**](https://vite.dev/) - Lightning-fast build tooling and development server
-- [**Hono**](https://hono.dev/) - Ultralight, modern backend framework
-- [**Cloudflare Workers**](https://developers.cloudflare.com/workers/) - Edge computing platform for global deployment
+| 层 | 实现 |
+| --- | --- |
+| 静态前端 | Vite 构建 + Workers Static Assets（`public/` 下 app.js / styles.css / PWA 资源），`_headers` 提供安全头 |
+| API | `src/worker/index.ts`：Hono 把 `/api/*` 转发给唯一的 `PLAN_DO` |
+| 存储 | `src/worker/store.js`：`PlanStore` Durable Object + SQLite-backed storage（`ctx.storage.sql`），随部署自动创建，无需预先建 D1 数据库 |
+| 兼容层 | `src/worker/compat.js`：SQL 兼容层、响应适配器、Web 标准 `node:crypto` 同步加密、安全工具、建表语句 |
 
-### ✨ Key Features
+业务代码与本地版基本同构：`db.prepare().get/all/run`、`send(res, ...)` 等调用通过兼容层桥接到 DO SQLite 与 `Response`，因此提醒策略、建议引擎、汇总文案、导出导入语义都保持原样。
 
-- 🔥 Hot Module Replacement (HMR) for rapid development
-- 📦 TypeScript support out of the box
-- 🛠️ ESLint configuration included
-- ⚡ Zero-config deployment to Cloudflare's global network
-- 🎯 API routes with Hono's elegant routing
-- 🔄 Full-stack development setup
-- 🔎 Built-in Observability to monitor your Worker
-
-Get started in minutes with local development or deploy directly via the Cloudflare dashboard. Perfect for building modern, performant web applications at the edge.
-
-<!-- dash-content-end -->
-
-## Getting Started
-
-To start a new project with this template, run:
-
-```bash
-npm create cloudflare@latest -- --template=cloudflare/templates/vite-react-template
-```
-
-A live deployment of this template is available at:
-[https://react-vite-template.templates.workers.dev](https://react-vite-template.templates.workers.dev)
-
-## Development
-
-Install dependencies:
+## 本地开发
 
 ```bash
 npm install
+npm run dev        # http://localhost:5173
+npm run check      # tsc + vite build + wrangler deploy --dry-run
+node scripts/verify-cloud.mjs   # 26 项端到端自检（需 dev 已启动）
 ```
 
-Start the development server with:
+`.dev.vars` 可放本地环境变量（已被 gitignore 排除）。
 
-```bash
-npm run dev
-```
+## 自动发布到 Cloudflare
 
-Your application will be available at [http://localhost:5173](http://localhost:5173).
+仓库已接入 Cloudflare Workers 的 Git 集成，推送到 `main` 后自动构建发布。构建命令 `npm run build`，部署用 `wrangler deploy`；`wrangler.json` 已声明 `PLAN_DO` 绑定与 `new_sqlite_classes` 迁移，首次部署会自动创建 Durable Object 命名空间，无需手动创建任何数据库。
 
-## Production
+发布后访问 `https://zhuyu.<你的子域>.workers.dev`。
 
-Build your project for production:
+### 配置大模型（可选）
 
-```bash
-npm run build
-```
+在 Cloudflare Dashboard → Workers → 设置 → 变量与机密，或 `npx wrangler secret put AI_API_KEY` 配置：
 
-Preview your build locally:
+- `AI_API_KEY`：模型服务密钥（Secret，不会进入代码、响应或日志）
+- `AI_BASE_URL`：OpenAI 兼容基址，默认 `https://api.openai.com/v1`
+- `AI_MODEL`：默认 `gpt-4o-mini`
 
-```bash
-npm run preview
-```
+未配置时使用纯本地规则分析，界面会明确标注引擎来源与隐私告知；启用后只有预备计划的标题 / 备注 / 期望标准会外发，且逐项截断。模型输出缺理由会自动回落本地规则。
 
-Deploy your project to Cloudflare Workers:
+### 自定义域名
 
-```bash
-npm run build && npm run deploy
-```
+绑定自定义域名后，设置变量 `ALLOWED_HOSTS=你的域名`（多个用逗号分隔），否则 Host 白名单只接受 `*.workers.dev` 与本机开发地址。
 
-Monitor your workers:
+## 安全与数据边界
 
-```bash
-npx wrangler tail
-```
-
-## Additional Resources
-
-- [Cloudflare Workers Documentation](https://developers.cloudflare.com/workers/)
-- [Vite Documentation](https://vitejs.dev/guide/)
-- [React Documentation](https://reactjs.org/)
-- [Hono Documentation](https://hono.dev/)
+- 每个账号独立 `user_id`，所有查询按账号过滤；导出 / 导入 / 快照 / 恢复都只作用于当前账号。
+- 敏感字段落库为 `enc:v1:` 密文，主密钥保存在 DO 内部；密码用 scrypt + 随机盐；会话 token 256 位随机、7 天有效、HttpOnly + SameSite=Strict。
+- 数据存放在 Cloudflare 的 Durable Object 中（单实例全局存储），不再是本地文件；跨设备通过同一账号登录即可看到自己的数据。
+- 备份语义：云端「快照」按账号生成并加密存放于 DO 内，保留最近 10 份；恢复只替换当前账号数据。
+- 本地 `scripts/verify-cloud.mjs` 的自检会在 dev 环境创建临时账号，重启 dev 即清空；生产首次部署为空库。

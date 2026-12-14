@@ -1,14 +1,333 @@
-<!doctype html>
-<html lang="en">
-	<head>
-		<meta charset="UTF-8" />
-		<link rel="icon" type="image/svg+xml" href="/vite.svg" />
-		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-		<title>Vite + React + TS</title>
-	</head>
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>明序 · 反拖延计划台</title>
+  <meta name="theme-color" content="#1e3a8a" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon-192.png" />
+  <link rel="stylesheet" href="/styles.css?v=9" />
+</head>
+<body>
+  <!-- 账号登录 / 注册 -->
+  <div id="authScreen" class="auth-screen">
+    <div class="auth-card">
+      <div class="auth-logo">✓</div>
+      <h1>明序 · 计划台</h1>
+      <p class="auth-sub">一个账号，只看得到属于你的计划</p>
+      <label>账号</label>
+      <input id="authUser" autocomplete="username" placeholder="你的账号名（至少 2 个字）" />
+      <label>密码</label>
+      <input id="authPass" type="password" autocomplete="current-password" placeholder="8–128 位" />
+      <label>验证码 <span class="hint-inline">看不清？点图片更换</span></label>
+      <div class="captcha-row">
+        <img id="captchaImg" alt="点击更换验证码" title="点击更换" />
+        <input id="authCaptcha" placeholder="输入图中字符" />
+      </div>
+      <p id="authErr" class="err"></p>
+      <div class="auth-actions">
+        <button id="authSubmit" class="primary">登录</button>
+        <button id="authRegister">注册账号</button>
+      </div>
+      <p class="auth-hint">首次使用请先点「注册账号」创建账号；已有账号直接点「登录」。<br />支持同一局域网多设备使用，各账号数据互相隔离。</p>
+    </div>
+  </div>
 
-	<body>
-		<div id="root"></div>
-		<script type="module" src="/src/react-app/main.tsx"></script>
-	</body>
+  <!-- 个人中心 -->
+  <div id="profileModal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2>个人中心</h2>
+        <button id="profileClose" class="close" aria-label="关闭">×</button>
+      </div>
+      <p class="muted left">当前账号：<b id="profileName">-</b></p>
+      <div class="divider"></div>
+      <h3>修改密码</h3>
+      <label>当前密码</label>
+      <input id="oldPwd" type="password" placeholder="当前密码" />
+      <label>新密码</label>
+      <input id="profileNewPwd" type="password" placeholder="新密码（8–128 位）" />
+      <label>验证码</label>
+      <div class="captcha-row">
+        <img id="profileCaptchaImg" alt="点击更换验证码" />
+        <input id="profileCaptcha" placeholder="输入图中字符" />
+      </div>
+      <div class="actions">
+        <button id="changePwdBtn" class="primary">确认修改</button>
+        <button id="logoutBtn">退出登录</button>
+      </div>
+      <p id="profileErr" class="err"></p>
+      <p class="muted left note">你的计划数据始终以本地密钥加密存储，各账号互相隔离。修改密码只影响登录凭证。</p>
+    </div>
+  </div>
+
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-mark">✓</span>
+        <div class="brand-text">
+          <h1>明序 · 计划台</h1>
+          <p>计划 → 提醒 → 执行 → 汇总 → 建议，一条闭环跑起来</p>
+        </div>
+      </div>
+      <div class="header-right">
+        <span id="todayDate" class="today-date"></span>
+        <button id="profileOpen" class="profile-btn">个人中心</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="appMain" hidden>
+    <!-- 今日概览 -->
+    <section class="overview span12">
+      <div class="overview-head">
+        <div>
+          <h2>今日概览</h2>
+          <p class="overview-sub" id="overviewGreeting">把今天的注意力，放在最重要的事上</p>
+        </div>
+        <span id="overviewDate" class="overview-date"></span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat stat-focus">
+          <span class="stat-ico">◷</span>
+          <div><b id="statDoing">0</b><span>进行中</span></div>
+        </div>
+        <div class="stat stat-todo">
+          <span class="stat-ico">◫</span>
+          <div><b id="statTodo">0</b><span>待执行</span></div>
+        </div>
+        <div class="stat stat-done">
+          <span class="stat-ico">✓</span>
+          <div><b id="statDone">0</b><span>已完成</span></div>
+        </div>
+        <div class="stat stat-rate">
+          <span class="stat-ico">%</span>
+          <div><b id="statRate">0%</b><span>今日完成率</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 执行台 -->
+    <section class="panel span5 exec-panel" id="execSection">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-amber">◷</span>
+          <div>
+            <h2>执行台</h2>
+            <p class="panel-sub">专注计时，随时可暂停</p>
+          </div>
+        </div>
+        <span id="execBadge" class="status-chip">待选择</span>
+      </div>
+      <select id="activeTask" class="exec-select"></select>
+      <div id="timer" class="timer">--:--</div>
+      <div id="timerLabel" class="muted timer-label">选择任务后点开始</div>
+      <div class="progress"><div id="progressBar"></div></div>
+      <div class="controls">
+        <button data-act="start" class="primary">开始</button>
+        <button data-act="pause">暂停</button>
+        <button data-act="resume">继续</button>
+        <button data-act="delay">延期 10 分钟</button>
+        <button data-act="complete" class="primary">完成</button>
+        <button data-act="void" class="ghost">作废</button>
+      </div>
+      <div id="runState" class="muted run-state"></div>
+      <div class="divider"></div>
+      <h3>执行汇总</h3>
+      <div id="summaryRows" class="summary-rows"></div>
+      <p id="summaryText" class="summary-text">完成任务后自动生成汇总描述。</p>
+    </section>
+
+    <!-- 提醒预览 -->
+    <section class="panel span7" id="reminderSection">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-rose">◉</span>
+          <div>
+            <h2>提醒预览</h2>
+            <p class="panel-sub">五级递进，帮跨过启动那一步</p>
+          </div>
+        </div>
+        <button id="refreshReminders" class="btn-ghost small">刷新</button>
+      </div>
+      <div id="reminderList" class="cards"></div>
+    </section>
+
+    <!-- 计划 -->
+    <section class="panel span6">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-blue">▦</span>
+          <div>
+            <h2>计划</h2>
+            <p class="panel-sub">日 / 周 / 月，分层安排</p>
+          </div>
+        </div>
+        <button id="addPlanBtn" class="btn-add" aria-expanded="false">+ 新建计划</button>
+      </div>
+      <form id="planForm" class="create-form" hidden>
+        <div class="form-grid">
+          <label class="field"><span>类型</span>
+            <select id="planType">
+              <option value="day">每日计划</option>
+              <option value="week">每周计划</option>
+              <option value="month">每月计划</option>
+            </select>
+          </label>
+          <label class="field field-full"><span>计划名称</span>
+            <input id="planTitle" placeholder="例如：今天的三件事" required />
+          </label>
+          <label class="field"><span>日期</span>
+            <input id="planDate" type="date" />
+          </label>
+          <label class="field"><span>优先级</span>
+            <select id="planPriority" title="优先级">
+              <option value="normal">普通</option>
+              <option value="high">高</option>
+              <option value="low">低</option>
+            </select>
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="primary">保存计划</button>
+          <button type="button" class="ghost" data-close-form="planForm">取消</button>
+        </div>
+      </form>
+      <div id="planList" class="list"></div>
+    </section>
+
+    <!-- 任务 -->
+    <section class="panel span6">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-indigo">✓</span>
+          <div>
+            <h2>任务</h2>
+            <p class="panel-sub">拆成可执行的小步骤</p>
+          </div>
+        </div>
+        <button id="addTaskBtn" class="btn-add" aria-expanded="false">+ 新建任务</button>
+      </div>
+      <form id="taskForm" class="create-form" hidden>
+        <div class="form-grid">
+          <label class="field field-full"><span>所属计划</span><select id="taskPlan"></select></label>
+          <label class="field field-full"><span>任务名称</span>
+            <input id="taskTitle" placeholder="任务名称" required />
+          </label>
+          <label class="field field-full"><span>第一步</span>
+            <input id="taskFirstStep" placeholder="例如：打开文档写标题" />
+          </label>
+          <label class="field"><span>预估时长</span>
+            <div class="field-row">
+              <input id="taskEstimate" type="number" min="5" max="480" value="25" />
+              <span class="unit">分钟</span>
+            </div>
+          </label>
+          <label class="field"><span>优先级</span>
+            <select id="taskPriority" title="优先级">
+              <option value="normal">普通</option>
+              <option value="high">高</option>
+              <option value="low">低</option>
+            </select>
+          </label>
+          <label class="field field-full"><span>计划完成时间</span>
+            <input id="taskDue" type="datetime-local" />
+          </label>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="primary">保存任务</button>
+          <button type="button" class="ghost" data-close-form="taskForm">取消</button>
+        </div>
+      </form>
+      <div id="taskList" class="list"></div>
+    </section>
+
+    <!-- 预备计划池 -->
+    <section class="panel span12">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-violet">◫</span>
+          <div>
+            <h2>预备计划池</h2>
+            <p class="panel-sub">先收集，再判断，后执行 <span id="aiEngine" class="status-chip">检测中…</span></p>
+          </div>
+        </div>
+      </div>
+      <p id="aiNotice" class="muted left note">正在检测分析引擎…</p>
+      <form id="backlogForm" class="backlog-form">
+        <input id="backlogTitle" placeholder="想完成的事，例如：做一个数据分析看板" required />
+        <select id="backlogUrgency">
+          <option value="urgent_important">紧急且重要</option>
+          <option value="urgent_not_important">紧急不重要</option>
+          <option value="not_urgent_important" selected>重要不紧急</option>
+          <option value="not_urgent_not_important">不紧急不重要</option>
+        </select>
+        <select id="backlogPriority" title="优先级">
+          <option value="normal">普通优先级</option>
+          <option value="high">高优先级</option>
+          <option value="low">低优先级</option>
+        </select>
+        <input id="backlogNotes" placeholder="补充背景 / 约束（可选）" />
+        <input id="backlogOutcome" placeholder="期望的完成标准（可选）" />
+        <button type="submit" class="primary">加入预备池</button>
+      </form>
+      <div id="backlogList" class="cards"></div>
+    </section>
+
+    <!-- 规划建议 -->
+    <section class="panel span12">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-teal">✦</span>
+          <div>
+            <h2>规划建议</h2>
+            <p class="panel-sub">每条建议都带原因</p>
+          </div>
+        </div>
+        <button id="refreshSuggestions" class="btn-ghost small">重新计算</button>
+      </div>
+      <div id="suggestionList" class="cards"></div>
+    </section>
+
+    <!-- 数据安全 -->
+    <section class="panel span12">
+      <div class="panel-head">
+        <div class="panel-heading">
+          <span class="panel-icon pi-slate">⛨</span>
+          <div>
+            <h2>数据安全</h2>
+            <p class="panel-sub">加密存储，可导出备份 <span id="securityStatus" class="status-chip">检查中…</span></p>
+          </div>
+        </div>
+      </div>
+      <div class="security-grid">
+        <div class="sec-box">
+          <h3>导出加密备份</h3>
+          <p class="muted left">只导出当前账号的数据为一个加密文件，可存网盘或传到另一台设备。</p>
+          <input id="exportPwd" type="password" placeholder="备份密码（至少 6 位，与登录密码独立）" />
+          <div class="actions"><button id="exportBtn">导出备份</button></div>
+        </div>
+        <div class="sec-box">
+          <h3>导入备份</h3>
+          <p class="muted left">合并保留现有数据；替换会清空当前账号后导入。不影响其他账号。</p>
+          <input id="importFile" type="file" accept=".json,application/json" />
+          <input id="importPwd" type="password" placeholder="备份密码" />
+          <select id="importMode">
+            <option value="merge">合并</option>
+            <option value="replace">替换（清空）</option>
+          </select>
+          <div class="actions"><button id="importBtn">导入</button></div>
+        </div>
+        <div class="sec-box">
+          <h3>自动备份 <button id="backupNow" class="btn-ghost small">立即备份</button></h3>
+          <p class="muted left">每次改动后自动生成快照，保留最近 10 份。恢复仅影响当前账号，且只能在这台主机上操作。</p>
+          <div id="backupList" class="list"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js?v=9"></script>
+</body>
 </html>
