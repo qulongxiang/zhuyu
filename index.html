@@ -1,84 +1,89 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<!-- 【模块：页面骨架】登录/注册双视图 + 应用主界面。模块按「概览→提醒→计划→任务→执行台→预备池→建议→用户管理→改进→安全」排列。 -->
+<!-- 【模块：页面骨架】启动态 / 认证三视图（登录·注册·忘记密码）+ 应用主界面。
+     主界面按「今日概览 → 提醒 → 计划 → 任务 → 执行台 → 预备池 → 建议 → 用户管理 → 改进 → 安全 → 日志」排列。
+     个人中心为主界面内的一节，不使用灰色遮罩弹窗；日志与用户管理仅管理员可见。 -->
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>明序 · 反拖延计划台</title>
-  <meta name="theme-color" content="#f7f5f1" />
+  <title>明序 · 计划台</title>
+  <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=13" />
+  <link rel="stylesheet" href="/styles.css?v=14" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
 
-  <!-- 认证：默认登录页，点「注册账号」切到注册页，注册页不出现登录按钮 -->
-  <div id="authScreen" class="auth-screen">
-    <div class="auth-card">
-      <div class="auth-brand">
-        <span class="auth-mark">序</span>
-        <div><h1>明序</h1><p>反拖延计划台</p></div>
-      </div>
-      <div class="auth-tabs" role="tablist">
-        <button id="tabLogin" class="active" role="tab">登录</button>
-        <button id="tabRegister" role="tab">注册账号</button>
-      </div>
-
-      <form id="loginForm" class="auth-form" autocomplete="on">
-        <label class="field"><span>账号</span><input id="authUser" autocomplete="username" placeholder="2–40 位中文 / 字母 / 数字 / 下划线" /></label>
-        <label class="field"><span>密码</span><input id="authPass" type="password" autocomplete="current-password" placeholder="8–128 位" /></label>
-        <label class="field"><span>验证码 <em>看不清点图片</em></span>
-          <span class="captcha-row"><img id="captchaImg" alt="点击更换验证码" title="点击更换" /><input id="authCaptcha" placeholder="输入图中字符" /></span>
-        </label>
-        <p id="authErr" class="err"></p>
-        <div class="auth-actions"><button type="submit" id="authSubmit" class="primary">登录</button></div>
-      </form>
-
-      <form id="registerForm" class="auth-form" hidden autocomplete="off">
-        <label class="field"><span>账号</span><input id="regUser" placeholder="2–40 位中文 / 字母 / 数字 / 下划线" /></label>
-        <label class="field"><span>昵称</span><input id="regNickname" placeholder="1–24 个字符，展示在个人中心与建议列表" /></label>
-        <label class="field"><span>密码</span><input id="regPass" type="password" placeholder="8–128 位，须含字母和数字" /></label>
-        <label class="field"><span>确认密码</span><input id="regConfirm" type="password" placeholder="再输入一次密码" /></label>
-        <label class="field"><span>验证码 <em>看不清点图片</em></span>
-          <span class="captcha-row"><img id="regCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="regCaptcha" placeholder="输入图中字符" /></span>
-        </label>
-        <p id="regErr" class="err"></p>
-        <div class="auth-actions">
-          <button type="submit" id="regSubmit" class="primary">注册并进入</button>
-          <button type="button" id="backToLogin" class="ghost">返回登录</button>
-        </div>
-      </form>
-      <p class="auth-hint">首次使用点「注册账号」创建账号，注册成功后自动登录。</p>
+  <!-- 启动态：仅品牌与细进度条，已登录刷新时不会闪出登录页 -->
+  <div id="bootScreen" class="boot-screen" aria-live="polite">
+    <div class="boot-inner">
+      <span class="boot-mark">序</span>
+      <div class="boot-name">明序</div>
+      <div class="boot-line"><i></i></div>
+      <div class="boot-tip">正在整理你的计划…</div>
     </div>
   </div>
 
-  <!-- 个人中心 -->
-  <div id="profileModal" class="modal" hidden>
-    <div class="modal-card">
-      <div class="modal-head"><h2>个人中心</h2><button id="profileClose" class="close" aria-label="关闭">×</button></div>
-      <div class="profile-grid">
-        <div class="prof-row"><span>当前账号</span><b id="profileName">-</b></div>
-        <div class="prof-row"><span>权限</span><b id="profileRole">普通用户</b></div>
-        <div class="prof-row"><span>最近登录</span><b id="profileLast">-</b></div>
+  <!-- 认证：默认登录页；注册页与忘记密码页各自独立，切换不产生页面跳转 -->
+  <div id="authScreen" class="auth-screen" hidden>
+    <div class="auth-card">
+      <aside class="auth-aside">
+        <span class="auth-mark">序</span>
+        <div class="auth-aside-text">
+          <h1>明序</h1>
+          <p>把想做的事，排成能做完的顺序。</p>
+        </div>
+        <div class="auth-aside-foot">计划 · 提醒 · 执行 · 汇总 · 建议</div>
+      </aside>
+      <div class="auth-pane">
+        <div id="authTabs" class="auth-tabs" role="tablist">
+          <button id="tabLogin" class="active" role="tab">登录</button>
+          <button id="tabRegister" role="tab">注册账号</button>
+        </div>
+
+        <form id="loginForm" class="auth-form" autocomplete="on">
+          <label class="field"><span>账号</span><input id="authUser" autocomplete="username" placeholder="2–40 位中文 / 字母 / 数字 / 下划线" /></label>
+          <label class="field"><span>密码</span><input id="authPass" type="password" autocomplete="current-password" placeholder="8–128 位" /></label>
+          <label class="field"><span>验证码 <em>看不清点图片</em></span>
+            <span class="captcha-row"><img id="captchaImg" alt="点击更换验证码" title="点击更换" /><input id="authCaptcha" placeholder="输入图中字符" /></span>
+          </label>
+          <p id="authErr" class="err"></p>
+          <div class="auth-actions"><button type="submit" id="authSubmit" class="primary">登录</button></div>
+          <div class="auth-foot"><button type="button" id="forgotBtn" class="link-btn">忘记密码？</button></div>
+        </form>
+
+        <form id="registerForm" class="auth-form" hidden autocomplete="off">
+          <label class="field"><span>账号</span><input id="regUser" placeholder="2–40 位中文 / 字母 / 数字 / 下划线" /></label>
+          <label class="field"><span>昵称</span><input id="regNickname" placeholder="1–24 个字符，展示在个人中心与建议列表" /></label>
+          <label class="field"><span>密码</span><input id="regPass" type="password" placeholder="8–128 位，须含字母和数字" /></label>
+          <label class="field"><span>确认密码</span><input id="regConfirm" type="password" placeholder="再输入一次密码" /></label>
+          <label class="field"><span>验证码 <em>看不清点图片</em></span>
+            <span class="captcha-row"><img id="regCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="regCaptcha" placeholder="输入图中字符" /></span>
+          </label>
+          <p id="regErr" class="err"></p>
+          <div class="auth-actions">
+            <button type="submit" id="regSubmit" class="primary">注册并进入</button>
+            <button type="button" id="backToLogin" class="ghost">返回登录</button>
+          </div>
+        </form>
+
+        <div id="forgotView" class="auth-form" hidden>
+          <div class="prompt-head"><span class="prompt-ico">?</span><div><h2>是否重置密码？</h2><p class="muted">填写账号后提交，请求会推送给管理员；由管理员在用户管理中为你重置。</p></div></div>
+          <label class="field"><span>账号</span><input id="forgotUser" placeholder="要找回的账号名" /></label>
+          <label class="field"><span>验证码 <em>看不清点图片</em></span>
+            <span class="captcha-row"><img id="forgotCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="forgotCaptcha" placeholder="输入图中字符" /></span>
+          </label>
+          <p id="forgotErr" class="err"></p>
+          <div class="auth-actions">
+            <button type="button" id="forgotSubmit" class="primary">是，提交重置请求</button>
+            <button type="button" id="forgotCancel" class="ghost">返回登录</button>
+          </div>
+          <p class="auth-hint">重置后的默认密码由管理员告知，登录后可立即在个人中心修改。</p>
+        </div>
+
+        <p id="authHint" class="auth-hint">首次使用点「注册账号」创建账号，注册成功后自动登录。</p>
       </div>
-      <div class="divider"></div>
-      <h3>修改昵称</h3>
-      <label class="field"><span>昵称</span><input id="profileNickname" placeholder="1–24 个字符" /></label>
-      <div class="actions"><button id="saveNicknameBtn" class="primary">保存昵称</button></div>
-      <div class="divider"></div>
-      <h3>修改密码 <button id="openPwdBtn" class="btn-ghost small">点击修改</button></h3>
-      <div id="pwdBox" hidden>
-        <label class="field"><span>新密码</span><input id="profileNewPwd" type="password" placeholder="8–128 位，须含字母和数字" /></label>
-        <label class="field"><span>确认密码</span><input id="profileConfirmPwd" type="password" placeholder="再输入一次新密码" /></label>
-        <label class="field"><span>验证码</span>
-          <span class="captcha-row"><img id="profileCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="profileCaptcha" placeholder="输入图中字符" /></span>
-        </label>
-        <div class="actions"><button id="changePwdBtn" class="primary">确认修改</button></div>
-      </div>
-      <p id="profileErr" class="err"></p>
-      <div class="divider"></div>
-      <div class="actions"><button id="logoutBtn" class="danger-ghost">退出登录</button></div>
     </div>
   </div>
 
@@ -91,11 +96,16 @@
   </header>
 
   <main id="appMain" hidden>
-    <!-- 今日概览 -->
-    <section class="overview">
+    <!-- 今日概览：焦点条 + 四项指标 -->
+    <section class="overview" id="overviewSection">
       <div class="overview-head">
         <div><h2>今日概览</h2><span id="overviewGreeting" hidden></span></div>
         <span id="overviewDate" class="overview-date"></span>
+      </div>
+      <div class="focus-bar">
+        <div class="focus-rate"><b id="focusRateBig">0%</b><span>今日完成率</span></div>
+        <div class="focus-copy"><strong id="focusHeadline">先从最小的一步开始</strong><span id="focusSub">把今天要做的事排好顺序，剩下的交给节奏。</span></div>
+        <div class="focus-ring" id="focusRing" aria-hidden="true"><span id="focusRingText">0%</span></div>
       </div>
       <div class="stat-grid">
         <div class="stat"><span class="stat-ico">◷</span><div><b id="statDoing">0</b><span>进行中</span></div></div>
@@ -105,10 +115,44 @@
       </div>
     </section>
 
+    <!-- 个人中心：主界面内的一节，无灰色遮罩 -->
+    <section class="panel profile-panel" id="profileSection" hidden>
+      <div class="panel-head">
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>个人中心</h2><span class="panel-caption">账号信息与安全设置</span></div></div>
+        <button id="profileClose" class="btn-ghost small">返回首页</button>
+      </div>
+      <div class="profile-grid">
+        <div class="prof-box"><span>当前账号</span><b id="profileName">-</b></div>
+        <div class="prof-box"><span>权限</span><b id="profileRole">普通用户</b></div>
+        <div class="prof-box"><span>最近登录</span><b id="profileLast">-</b></div>
+      </div>
+      <div class="profile-edit">
+        <div class="edit-block">
+          <h3>修改昵称</h3>
+          <label class="field"><span>昵称</span><input id="profileNickname" placeholder="1–24 个字符" /></label>
+          <div class="actions"><button id="saveNicknameBtn" class="primary">保存昵称</button></div>
+        </div>
+        <div class="edit-block">
+          <h3>修改密码 <button id="openPwdBtn" class="btn-ghost small">点击修改</button></h3>
+          <div id="pwdBox" hidden>
+            <label class="field"><span>新密码</span><input id="profileNewPwd" type="password" placeholder="8–128 位，须含字母和数字" /></label>
+            <label class="field"><span>确认密码</span><input id="profileConfirmPwd" type="password" placeholder="再输入一次新密码" /></label>
+            <label class="field"><span>验证码</span>
+              <span class="captcha-row"><img id="profileCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="profileCaptcha" placeholder="输入图中字符" /></span>
+            </label>
+            <div class="actions"><button id="changePwdBtn" class="primary">确认修改</button></div>
+          </div>
+        </div>
+      </div>
+      <p id="profileErr" class="err"></p>
+      <div class="divider"></div>
+      <div class="actions"><button id="logoutBtn" class="danger-ghost">退出登录</button></div>
+    </section>
+
     <!-- 提醒预览 -->
     <section class="panel" id="reminderSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>提醒预览</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>提醒预览</h2><span class="panel-caption">按五级节奏提醒，先看最近该做的</span></div></div>
         <button id="refreshReminders" class="btn-ghost small">刷新</button>
       </div>
       <div id="reminderList" class="reminder-list"></div>
@@ -117,7 +161,7 @@
     <!-- 计划 -->
     <section class="panel" id="planSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>计划</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>计划</h2><span class="panel-caption">日 / 周 / 月分层</span></div></div>
         <div class="head-tools">
           <select id="planSort" class="mini-select"><option value="custom">自定义顺序</option><option value="priority">按优先级</option></select>
           <button id="addPlanBtn" class="btn-add" aria-expanded="false">+ 新建计划</button>
@@ -138,7 +182,7 @@
     <!-- 任务 -->
     <section class="panel" id="taskSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>任务</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>任务</h2><span class="panel-caption">可拆成多步，也可不关联计划</span></div></div>
         <div class="head-tools">
           <select id="taskSort" class="mini-select"><option value="custom">自定义顺序</option><option value="priority">按优先级</option></select>
           <button id="addTaskBtn" class="btn-add" aria-expanded="false">+ 新建任务</button>
@@ -165,7 +209,7 @@
     <!-- 执行台 -->
     <section class="panel" id="execSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>执行台</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>执行台</h2><span class="panel-caption">专注计时与温柔汇总</span></div></div>
         <span id="execBadge" class="status-chip">待选择</span>
       </div>
       <div class="exec-grid">
@@ -192,7 +236,7 @@
     <!-- 预备计划池 -->
     <section class="panel" id="backlogSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>预备计划池</h2></div><span id="aiEngine" class="status-chip">检测中…</span></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>预备计划池</h2><span class="panel-caption">先收集，再判断，后执行</span></div><span id="aiEngine" class="status-chip">检测中…</span></div>
       </div>
       <p id="aiNotice" class="muted left note">正在检测分析引擎…</p>
       <form id="backlogForm" class="backlog-form">
@@ -209,30 +253,33 @@
     <!-- 规划建议 -->
     <section class="panel" id="suggestionSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>规划建议</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>规划建议</h2><span class="panel-caption">每条建议都带上「为什么」</span></div></div>
         <button id="refreshSuggestions" class="btn-ghost small">重新计算</button>
       </div>
       <div id="suggestionList" class="cards"></div>
     </section>
 
-    <!-- 维护模块（仅管理员） -->
+    <!-- 用户管理（仅管理员） -->
     <section class="panel" id="adminSection" hidden>
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>用户管理</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>用户管理</h2><span class="panel-caption">权限与密码维护</span></div></div>
         <button id="refreshUsers" class="btn-ghost small">刷新</button>
       </div>
+      <div class="sub-head"><h3>重置密码请求</h3><span class="muted">查看请求后，在下方用户列表对相应账号执行「重置密码」。</span><button id="refreshResetReq" class="btn-ghost small">刷新</button></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>申请时间</th><th>状态</th><th>操作</th></tr></thead><tbody id="resetReqTable"></tbody></table></div>
+      <div class="sub-head"><h3>全部用户</h3></div>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>最近登录</th><th>权限</th><th>操作</th></tr></thead><tbody id="userTable"></tbody></table></div>
     </section>
 
     <!-- 功能改进 -->
     <section class="panel" id="requestSection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>功能改进</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>功能改进</h2><span class="panel-caption">全员可见，仅提交人可修改</span></div></div>
       </div>
       <form id="requestForm" class="request-form">
-        <input id="reqDescription" placeholder="问题描述 / 功能建议（4–600 字）" required />
-        <input id="reqExpected" placeholder="期望结果（可选）" />
-        <button type="submit" class="primary">提交建议</button>
+        <label class="field field-full"><span>问题描述 / 功能建议（4–2000 字，支持长文本）</span><textarea id="reqDescription" rows="3" placeholder="把遇到的问题或想法写清楚，长文本会自动折行显示" required></textarea></label>
+        <label class="field"><span>期望结果（可选）</span><input id="reqExpected" placeholder="你希望它变成什么样" /></label>
+        <div class="form-actions"><button type="submit" id="reqSubmit" class="primary">提交建议</button></div>
       </form>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody></table></div>
     </section>
@@ -240,7 +287,7 @@
     <!-- 数据安全 -->
     <section class="panel" id="securitySection">
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>数据安全</h2></div><span id="securityStatus" class="status-chip">检查中…</span></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>数据安全</h2><span class="panel-caption">加密存储，可导出备份</span></div><span id="securityStatus" class="status-chip">检查中…</span></div>
       </div>
       <div class="security-grid">
         <div class="sec-box"><h3>导出加密备份</h3><p class="muted left">只导出当前账号的数据为一个加密文件。</p><input id="exportPwd" type="password" placeholder="备份密码（至少 6 位）" /><div class="actions"><button id="exportBtn">导出备份</button></div></div>
@@ -249,10 +296,10 @@
       </div>
     </section>
 
-    <!-- 日志：登录日志与操作日志 -->
-    <section class="panel" id="logSection">
+    <!-- 日志：登录日志与操作日志，仅管理员可见 -->
+    <section class="panel" id="logSection" hidden>
       <div class="panel-head">
-        <div class="panel-heading"><div><h2>日志</h2></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>日志</h2><span class="panel-caption">登录与操作留痕</span></div></div>
         <div class="head-tools">
           <button id="logTabLogin" class="btn-ghost small active">登录日志</button>
           <button id="logTabOperation" class="btn-ghost small">操作日志</button>
@@ -264,6 +311,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=13"></script>
+  <script src="/app.js?v=14"></script>
 </body>
 </html>

@@ -1,5 +1,6 @@
-// 【模块：前端主逻辑】登录/注册双视图、个人中心、计划与任务排序/移动/多步、
-// 执行台计时、提醒、预备池转正、维护模块、功能改进、备份。所有数据经同源 /api/* 读取。
+// 【模块：前端主逻辑】启动态 / 认证三视图（登录·注册·忘记密码）、个人中心内嵌视图、
+// 计划与任务排序/移动/多步、执行台计时、提醒、预备池转正、用户管理、功能改进、日志、备份。
+// 所有数据经同源 /api/* 读取；能力探测让同一套前端也能运行在精简版本地服务上。
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pad = (v) => String(v).padStart(2, '0');
@@ -11,16 +12,25 @@ const fmtDur = (s) => {
 const clockOf = (iso) => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
 const fmtTime = (iso) => iso ? String(iso).replace('T', ' ').slice(0, 16) : '—';
 
-let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [] };
+let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [] };
+let caps = { requests: false, admin: false, logs: false, resetReq: false };
 let currentTaskId = null;
 let summaryCache = {};
 let authMode = 'login';
 
+// 统一请求：超时保护 + 401 自动回到登录态，避免请求挂起时界面"卡住没反应"
 async function api(path, method = 'GET', body) {
-  const res = await fetch(path, {
-    method, headers: body ? { 'Content-Type': 'application/json' } : {},
-    body: body ? JSON.stringify(body) : undefined
-  });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 15000);
+  let res;
+  try {
+    res = await fetch(path, {
+      method, headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined, signal: ctrl.signal
+    });
+  } catch (e) {
+    throw new Error(e.name === 'AbortError' ? '请求超时，请稍后重试' : '网络连接失败，请稍后重试');
+  } finally { clearTimeout(timer); }
   let data;
   try { data = await res.json(); } catch { data = { error: res.statusText }; }
   if (!res.ok) {
@@ -28,6 +38,18 @@ async function api(path, method = 'GET', body) {
     throw new Error(data.error || '请求失败');
   }
   return data;
+}
+// 写操作按钮：立即禁用并显示进行中，杜绝等待期重复点击造成重复提交
+async function withLoading(btn, label, fn) {
+  const original = btn.textContent;
+  btn.disabled = true; btn.textContent = label;
+  try { return await fn(); }
+  finally { btn.disabled = false; btn.textContent = original; }
+}
+// 只探测接口是否存在（404/405 视为精简版不支持），不把 401/403 当成能力缺失
+async function probe(path) {
+  try { const r = await fetch(path); return r.status !== 404 && r.status !== 405; }
+  catch { return false; }
 }
 
 const allTasks = () => [...state.plans.flatMap((p) => p.tasks || []), ...(state.standaloneTasks || [])];
@@ -70,6 +92,26 @@ function priorityTag(p) {
 function providerLabel(p) {
   return { openai: '大模型建议', local: '本地规则建议', 'local-rules': '本地规则建议', 'local-fallback': '模型输出不完整，已按本地规则补齐' }[p] || String(p || '本地规则建议');
 }
+// 长文本单元格：超过 160 字先折叠，点击展开；折行不撑破表格，Markdown 符号原样保留
+function longCell(text) {
+  const s = String(text ?? '');
+  if (!s) return '<span class="muted">—</span>';
+  if (s.length <= 160) return `<span class="long-text">${esc(s)}</span>`;
+  const short = s.slice(0, 160);
+  return `<span class="long-text" data-long-short>${esc(short)}…</span><span class="long-text" data-long-full hidden>${esc(s)}</span><button class="long-toggle" data-long-toggle>展开全文（${s.length} 字）</button>`;
+}
+function bindLongToggles(root) {
+  root.querySelectorAll('button[data-long-toggle]').forEach((btn) => {
+    btn.onclick = () => {
+      const td = btn.closest('td');
+      const short = td.querySelector('[data-long-short]');
+      const full = td.querySelector('[data-long-full]');
+      const open = full.hidden;
+      full.hidden = !open; short.hidden = open;
+      btn.textContent = open ? '收起' : `展开全文（${full.textContent.length} 字）`;
+    };
+  });
+}
 
 // ---------- 渲染 ----------
 function renderOverview() {
@@ -77,10 +119,18 @@ function renderOverview() {
   const doing = all.filter((t) => t.status === 'doing').length;
   const done = all.filter((t) => t.status === 'done').length;
   const todo = all.filter((t) => t.status === 'todo').length;
+  const rate = all.length ? Math.round(done / all.length * 100) : 0;
   $('statDoing').textContent = doing;
   $('statTodo').textContent = todo;
   $('statDone').textContent = done;
-  $('statRate').textContent = (all.length ? Math.round(done / all.length * 100) : 0) + '%';
+  $('statRate').textContent = rate + '%';
+  $('focusRateBig').textContent = rate + '%';
+  $('focusRing').style.setProperty('--p', rate);
+  $('focusRingText').textContent = rate + '%';
+  $('focusHeadline').textContent = doing ? '正在执行中，保持节奏' : todo ? '今天还有任务等着你' : done ? '今天的任务都完成了' : '先从最小的一步开始';
+  $('focusSub').textContent = doing ? '先专注眼前的这一步，其他的事按顺序来。'
+    : todo ? `还有 ${todo} 件待执行，挑最重要的一件开始就好。`
+    : done ? '做得很好，记得给自己留一点休息。' : '把今天要做的事排好顺序，剩下的交给节奏。';
   const d = new Date();
   $('overviewDate').textContent = `${d.getMonth() + 1} 月 ${d.getDate()} 日 · 周${['日','一','二','三','四','五','六'][d.getDay()]}`;
   $('overviewGreeting').textContent = doing ? '正在执行中，保持节奏，先专注眼前的这一步。'
@@ -282,17 +332,19 @@ async function loadReminders() {
 function renderHeaderNav() {
   const nav = $('headerNav');
   nav.innerHTML = '';
-  if (state.account?.isAdmin) {
-    const b1 = document.createElement('button'); b1.textContent = '维护'; b1.onclick = () => { $('adminSection').hidden = false; $('adminSection').scrollIntoView({ behavior: 'smooth', block: 'start' }); };
-    nav.appendChild(b1);
-  }
-  const b2 = document.createElement('button'); b2.textContent = '功能改进'; b2.onclick = () => $('requestSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
-  nav.appendChild(b2);
-  $('adminSection').hidden = !state.account?.isAdmin;
+  const add = (text, target) => {
+    const b = document.createElement('button');
+    b.textContent = text;
+    b.onclick = () => { target.hidden = false; target.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
+    nav.appendChild(b);
+  };
+  if (caps.admin) add('用户管理', $('adminSection'));
+  if (caps.requests) add('功能改进', $('requestSection'));
+  if (caps.logs) add('日志', $('logSection'));
 }
 
 async function loadUsers() {
-  if (!state.account?.isAdmin) return;
+  if (!caps.admin) return;
   try {
     state.users = await api('/api/admin/users');
     $('userTable').innerHTML = state.users.map((u) => `<tr>
@@ -309,30 +361,59 @@ async function loadUsers() {
     });
     $('userTable').querySelectorAll('button[data-reset]').forEach((b) => {
       b.onclick = async () => {
-        if (!confirm('确定重置该用户密码？重置后默认密码为 jht890908，原会话会全部失效。')) return;
-        try { await api(`/api/admin/users/${b.dataset.reset}/reset-password`, 'POST', {}); alert('密码已重置'); await loadUsers(); }
+        if (!confirm('确定重置该用户密码？重置后原会话会全部失效。')) return;
+        try { await api(`/api/admin/users/${b.dataset.reset}/reset-password`, 'POST', {}); alert('密码已重置'); await loadUsers(); await loadResetRequests(); }
         catch (e) { alert(e.message); }
       };
     });
   } catch (e) { $('userTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
+// 管理员：查看用户提交的重置密码请求，处理请到用户列表执行重置
+async function loadResetRequests() {
+  if (!caps.resetReq) return;
+  try {
+    state.resetRequests = await api('/api/admin/reset-requests');
+    $('resetReqTable').innerHTML = state.resetRequests.map((r) => `<tr>
+      <td class="no">${r.no}</td><td class="mono">${esc(r.username)}</td><td>${esc(r.nickname)}</td>
+      <td class="mono">${esc(fmtTime(r.createdAt))}</td>
+      <td><span class="badge ${r.status === 'handled' ? 'badge-resolved' : 'badge-open'}">${r.status === 'handled' ? '已处理' : '待处理'}</span></td>
+      <td>${r.status === 'pending' ? `<button data-handle="${esc(r.id)}">标记已处理</button><button data-goto-user="${esc(r.userId)}">去重置密码</button>` : `<span class="muted">${esc(r.handledBy || '')}</span>`}</td>
+    </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无重置密码请求</td></tr>';
+    $('resetReqTable').querySelectorAll('button[data-handle]').forEach((b) => {
+      b.onclick = async () => {
+        try { await api(`/api/admin/reset-requests/${b.dataset.handle}/handle`, 'POST', {}); await loadResetRequests(); }
+        catch (e) { alert(e.message); }
+      };
+    });
+    $('resetReqTable').querySelectorAll('button[data-goto-user]').forEach((b) => {
+      b.onclick = () => {
+        $('userTable').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        const row = [...$('userTable').querySelectorAll('button[data-reset]')].find((x) => x.dataset.reset === b.dataset.gotoUser);
+        if (row) { row.focus(); row.style.outline = '2px solid var(--accent)'; }
+      };
+    });
+  } catch (e) { $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
+}
+
 async function loadRequests() {
+  if (!caps.requests) return;
   try {
     state.requests = await api('/api/requests');
     $('requestTable').innerHTML = state.requests.map((r) => `<tr>
       <td class="no">${r.no}</td><td>${esc(r.author)}${r.mine ? ' <span class="muted">(我)</span>' : ''}</td>
-      <td>${esc(r.description)}</td><td>${esc(r.expected || '—')}</td>
+      <td class="cell-long">${longCell(r.description)}</td><td class="cell-long">${longCell(r.expected || '—')}</td>
       <td><span class="badge ${r.status === 'resolved' ? 'badge-resolved' : 'badge-open'}">${r.status === 'resolved' ? '已解决' : '待处理'}</span></td>
       <td>${r.canResolve ? `<button data-resolve="${esc(r.id)}">已解决</button>` : ''}${r.canEdit ? `<button data-edit="${esc(r.id)}">编辑</button><button data-del-req="${esc(r.id)}">删除</button>` : ''}</td>
     </tr>`).join('') || '<tr><td colspan="6" class="muted">还没有改进建议，欢迎提交第一条</td></tr>';
+    bindLongToggles($('requestTable'));
     $('requestTable').querySelectorAll('button[data-resolve]').forEach((b) => {
       b.onclick = async () => { try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); } };
     });
     $('requestTable').querySelectorAll('button[data-edit]').forEach((b) => {
       b.onclick = async () => {
         const cur = state.requests.find((x) => x.id === b.dataset.edit);
-        const description = prompt('问题描述（4–600 字）', cur.description);
+        const description = prompt('问题描述（4–2000 字）', cur.description);
         if (description === null) return;
         const expected = prompt('期望结果（可选）', cur.expected || '') ?? '';
         try { await api(`/api/requests/${b.dataset.edit}/update`, 'POST', { description, expected }); await loadRequests(); }
@@ -356,14 +437,16 @@ async function load() {
   } catch (e) { alert(e.message); }
 }
 
-// ---------- 认证：默认登录页，注册页不显示登录按钮 ----------
+// ---------- 认证：启动态 → 登录 / 注册 / 忘记密码三视图 ----------
 const CAPTCHA_FAILED_IMG = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" width="132" height="44"><rect width="132" height="44" fill="#fff7ed"/><text x="66" y="27" text-anchor="middle" fill="#c2410c" font-size="12" font-family="sans-serif">加载失败，点击重试</text></svg>');
+  '<svg xmlns="http://www.w3.org/2000/svg" width="132" height="44"><rect width="132" height="44" fill="#eef6f2"/><text x="66" y="27" text-anchor="middle" fill="#0b7260" font-size="12" font-family="sans-serif">加载失败，点击重试</text></svg>');
+function hideBoot() { $('bootScreen').hidden = true; }
 function showAuth(msg = '') {
-  $('authScreen').style.display = 'flex';
+  hideBoot();
+  $('authScreen').hidden = false;
   $('appMain').hidden = true;
   document.querySelector('.app-header').hidden = true;
-  $('profileModal').hidden = true;
+  $('profileSection').hidden = true;
   $('authErr').textContent = msg || '';
   switchAuth('login');
 }
@@ -371,28 +454,53 @@ function switchAuth(mode) {
   authMode = mode;
   $('loginForm').hidden = mode !== 'login';
   $('registerForm').hidden = mode !== 'register';
+  $('forgotView').hidden = mode !== 'forgot';
+  $('authTabs').hidden = mode === 'forgot';
+  $('authHint').hidden = mode !== 'login';
   $('tabLogin').classList.toggle('active', mode === 'login');
   $('tabRegister').classList.toggle('active', mode === 'register');
-  $('authErr').textContent = ''; $('regErr').textContent = '';
-  refreshCaptcha(mode === 'login' ? 'auth' : 'reg');
+  $('authErr').textContent = ''; $('regErr').textContent = ''; $('forgotErr').textContent = '';
+  refreshCaptcha(mode === 'login' ? 'auth' : mode === 'register' ? 'reg' : 'forgot');
 }
 async function refreshCaptcha(which) {
-  const img = which === 'auth' ? $('captchaImg') : which === 'reg' ? $('regCaptchaImg') : $('profileCaptchaImg');
+  const img = which === 'auth' ? $('captchaImg') : which === 'reg' ? $('regCaptchaImg') : which === 'forgot' ? $('forgotCaptchaImg') : $('profileCaptchaImg');
   try {
     const c = await api('/api/captcha');
     img.src = c.image; img.dataset.id = c.id; img.alt = '点击更换验证码'; img.title = '点击更换';
   } catch (e) {
     img.dataset.id = ''; img.src = CAPTCHA_FAILED_IMG; img.title = '点击重试';
-    const err = which === 'auth' ? $('authErr') : which === 'reg' ? $('regErr') : $('profileErr');
+    const err = which === 'auth' ? $('authErr') : which === 'reg' ? $('regErr') : which === 'forgot' ? $('forgotErr') : $('profileErr');
     if (!err.textContent) err.textContent = e?.message || '验证码加载失败，请点击图片重试';
   }
 }
 $('captchaImg').onclick = () => refreshCaptcha('auth');
 $('regCaptchaImg').onclick = () => refreshCaptcha('reg');
+$('forgotCaptchaImg').onclick = () => refreshCaptcha('forgot');
 $('profileCaptchaImg').onclick = () => refreshCaptcha('profile');
 $('tabLogin').onclick = () => switchAuth('login');
 $('tabRegister').onclick = () => switchAuth('register');
 $('backToLogin').onclick = () => switchAuth('login');
+$('forgotBtn').onclick = () => switchAuth('forgot');
+$('forgotCancel').onclick = () => switchAuth('login');
+$('forgotSubmit').onclick = async () => {
+  const username = $('forgotUser').value.trim();
+  $('forgotErr').textContent = '';
+  if (!USER_RE.test(username)) { $('forgotErr').textContent = '请输入有效的账号名（2–40 位）'; return; }
+  await withLoading($('forgotSubmit'), '提交中…', async () => {
+    try {
+      const r = await api('/api/auth/reset-request', 'POST', {
+        username, captchaId: $('forgotCaptchaImg').dataset.id, captchaText: $('forgotCaptcha').value
+      });
+      $('forgotCaptcha').value = '';
+      alert(r.message || '重置密码请求已推送给管理员，请等待处理。');
+      switchAuth('login');
+    } catch (e) {
+      $('forgotErr').textContent = /not found|404/i.test(e.message)
+        ? '当前服务不支持在线提交，请直接联系管理员重置密码。' : e.message;
+      refreshCaptcha('forgot');
+    }
+  });
+};
 
 // 前端格式校验与后端一致，避免明显错误还要走一趟网络
 const USER_RE = /^[\u4e00-\u9fa5A-Za-z0-9_]{2,40}$/;
@@ -423,9 +531,11 @@ $('registerForm').addEventListener('submit', async (e) => {
   catch (err) { $('regErr').textContent = err.message; refreshCaptcha('reg'); }
 });
 
-// ---------- 个人中心 ----------
-$('profileOpen').onclick = () => {
-  $('profileModal').hidden = false;
+// ---------- 个人中心：主界面内的独立视图，不使用灰色遮罩弹窗 ----------
+function showProfileView() {
+  [...document.querySelectorAll('main > section')].forEach((s) => { if (s.id !== 'profileSection') s.hidden = true; });
+  $('profileSection').hidden = false;
+  $('profileOpen').textContent = '返回首页';
   $('profileName').textContent = state.account?.username || '我';
   $('profileNickname').value = state.account?.nickname || '';
   $('profileRole').textContent = state.account?.isSuper ? '超级账号（管理员）' : state.account?.isAdmin ? '管理员' : '普通用户';
@@ -433,8 +543,22 @@ $('profileOpen').onclick = () => {
   $('pwdBox').hidden = true;
   $('profileErr').textContent = '';
   refreshCaptcha('profile');
-};
-$('profileClose').onclick = () => { $('profileModal').hidden = true; };
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+}
+function closeProfileView() {
+  $('profileSection').hidden = true;
+  [...document.querySelectorAll('main > section')].forEach((s) => {
+    if (s.id === 'profileSection') return;
+    if (s.id === 'adminSection') { s.hidden = !caps.admin; return; }
+    if (s.id === 'logSection') { s.hidden = !caps.logs; return; }
+    if (s.id === 'requestSection') { s.hidden = !caps.requests; return; }
+    s.hidden = false;
+  });
+  $('profileOpen').textContent = '个人中心';
+  revealSections();
+}
+$('profileOpen').onclick = () => $('profileSection').hidden ? showProfileView() : closeProfileView();
+$('profileClose').onclick = closeProfileView;
 $('saveNicknameBtn').onclick = async () => {
   try {
     const r = await api('/api/account/nickname', 'POST', { nickname: $('profileNickname').value.trim() });
@@ -453,13 +577,13 @@ $('changePwdBtn').onclick = async () => {
   try {
     await api('/api/account/password', 'POST', body);
     $('profileNewPwd').value = ''; $('profileConfirmPwd').value = ''; $('profileCaptcha').value = '';
-    $('profileErr').textContent = ''; $('pwdBox').hidden = true; $('profileModal').hidden = true;
+    $('profileErr').textContent = ''; $('pwdBox').hidden = true;
+    closeProfileView();
     alert('密码已修改，下次登录请用新密码');
   } catch (e) { $('profileErr').textContent = e.message; refreshCaptcha('profile'); }
 };
 $('logoutBtn').onclick = async () => {
   try { await api('/api/auth/logout', 'POST', {}); } catch { /* ignore */ }
-  $('profileModal').hidden = true;
   $('authUser').value = ''; $('authPass').value = '';
   showAuth();
 };
@@ -470,7 +594,7 @@ function toggleForm(form, btn, openLabel, closeLabel) {
   form.hidden = !willOpen;
   btn.textContent = willOpen ? closeLabel : openLabel;
   btn.setAttribute('aria-expanded', String(willOpen));
-  if (willOpen) { const first = form.querySelector('input:not([type=hidden]), select'); if (first) first.focus(); }
+  if (willOpen) { const first = form.querySelector('input:not([type=hidden]), select, textarea'); if (first) first.focus(); }
 }
 $('addPlanBtn').onclick = () => toggleForm($('planForm'), $('addPlanBtn'), '+ 新建计划', '收起表单');
 $('addTaskBtn').onclick = () => toggleForm($('taskForm'), $('addTaskBtn'), '+ 新建任务', '收起表单');
@@ -552,16 +676,24 @@ $('backlogForm').addEventListener('submit', async (e) => {
     await load();
   } catch (err) { alert(err.message); }
 });
+// 提交建议：按钮立即进入"提交中…"并禁用，配合后端 60 秒幂等，杜绝卡顿时多点产生两条数据
 $('requestForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  try {
-    await api('/api/requests', 'POST', { description: $('reqDescription').value.trim(), expected: $('reqExpected').value.trim() });
-    $('reqDescription').value = ''; $('reqExpected').value = '';
-    await loadRequests();
-  } catch (err) { alert(err.message); }
+  const description = $('reqDescription').value.trim();
+  const expected = $('reqExpected').value.trim();
+  if (description.length < 4 || description.length > 2000) { alert('问题描述需为 4–2000 字'); return; }
+  if (expected.length > 2000) { alert('期望结果不能超过 2000 字'); return; }
+  await withLoading($('reqSubmit'), '提交中…', async () => {
+    try {
+      await api('/api/requests', 'POST', { description, expected });
+      $('reqDescription').value = ''; $('reqExpected').value = '';
+      await loadRequests();
+    } catch (err) { alert(err.message); }
+  });
 });
 $('refreshReminders').onclick = loadReminders;
 $('refreshUsers').onclick = loadUsers;
+$('refreshResetReq').onclick = loadResetRequests;
 $('refreshSuggestions').onclick = async () => { try { await api('/api/suggestions/refresh', 'POST', {}); await load(); } catch (e) { alert(e.message); } };
 $('planSort').onchange = renderPlans;
 $('taskSort').onchange = renderTaskList;
@@ -601,16 +733,18 @@ $('importBtn').onclick = async () => {
   } catch (e) { alert(e.message); }
 };
 $('backupNow').onclick = async () => { try { await api('/api/backup', 'POST', {}); await loadBackups(); alert('已生成备份'); } catch (e) { alert(e.message); } };
-// ---------- 登录日志 / 操作日志 ----------
-// 后端事件码 -> 中文名；自动记录的业务动作已是中文，原样显示。
+
+// ---------- 登录日志 / 操作日志（仅管理员） ----------
 const EVENT_NAMES = {
   REGISTER: '注册账号', LOGIN_OK: '登录成功', LOGIN_FAIL: '登录失败',
   LOCKED: '账号临时锁定', LOGOUT: '退出登录', PASSWORD_CHANGE: '修改密码',
-  ADMIN_RESET_PWD: '重置密码', ADMIN_ROLE: '调整管理员权限', RESTORE: '恢复备份'
+  ADMIN_RESET_PWD: '重置密码', ADMIN_ROLE: '调整管理员权限', RESTORE: '恢复备份',
+  RESET_REQUEST: '申请重置密码', ADMIN_HANDLE_RESET_REQ: '处理重置密码请求'
 };
 let logCategory = 'login';
 async function loadLogs() {
-  const all = $('logAll').checked && state.account?.isAdmin ? '&scope=all' : '';
+  if (!caps.logs) return;
+  const all = $('logAll').checked ? '&scope=all' : '';
   try {
     const r = await api(`/api/logs/events?category=${logCategory}${all}`);
     $('logTable').innerHTML = r.items.length
@@ -638,26 +772,44 @@ async function loadAiStatus() {
   } catch { $('aiEngine').textContent = '本地规则分析'; $('aiNotice').textContent = '当前为本地规则分析，你的内容不会发送到任何外部服务。'; }
 }
 function revealSections() {
-  const list = [...document.querySelectorAll('main > section')];
+  const list = [...document.querySelectorAll('main > section')].filter((el) => !el.hidden);
   list.forEach((el, i) => { el.classList.add('reveal'); el.style.setProperty('--delay', `${Math.min(i, 5) * 80}ms`); });
   requestAnimationFrame(() => list.forEach((el) => el.classList.add('in')));
 }
 async function enterApp() {
-  $('authScreen').style.display = 'none';
+  $('authScreen').hidden = true;
+  hideBoot();
   document.querySelector('.app-header').hidden = false;
   $('appMain').hidden = false;
+  // 从个人中心视图退出或重新登录时，先恢复全部主界面区块，再按权限收敛隐藏
+  [...document.querySelectorAll('main > section')].forEach((s) => { if (s.id !== 'profileSection') s.hidden = false; });
+  $('profileSection').hidden = true;
+  $('profileOpen').textContent = '个人中心';
   try { state.account = { ...state.account, ...(await api('/api/account')) }; } catch { /* 保持 auth/state 的信息 */ }
+  // 能力探测：精简版本地服务没有改进 / 管理员接口时，隐藏对应模块而不是报错
+  const [hasRequests, hasResetReq] = await Promise.all([probe('/api/requests'), probe('/api/admin/reset-requests')]);
+  caps = {
+    requests: hasRequests,
+    admin: !!state.account?.isAdmin,
+    logs: !!state.account?.isAdmin,
+    resetReq: !!state.account?.isAdmin && hasResetReq
+  };
+  $('requestSection').hidden = !caps.requests;
+  $('adminSection').hidden = !caps.admin;
+  $('logSection').hidden = !caps.logs;
+  $('logAllWrap').hidden = !caps.logs;
   renderHeaderNav();
   try { const s = await api('/api/status'); $('securityStatus').textContent = s.locked ? '已锁定' : s.hasPassword ? '已加密' : '未加密'; } catch { $('securityStatus').textContent = '状态未知'; }
   await load();
   await loadReminders(); await loadBackups(); await loadAiStatus();
-  if (state.account?.isAdmin) await loadUsers();
-  await loadRequests();
-  $('logAllWrap').hidden = !state.account?.isAdmin;
-  await loadLogs();
+  if (caps.admin) await loadUsers();
+  if (caps.resetReq) await loadResetRequests();
+  if (caps.requests) await loadRequests();
+  if (caps.logs) await loadLogs();
   revealSections();
 }
 
+// 启动：先显示品牌启动态，确认会话后再切到对应界面，已登录刷新不会闪出登录页
 (async () => {
   try {
     const s = await api('/api/auth/state');

@@ -1,13 +1,13 @@
 {
-  "name": "反拖延计划台",
-  "short_name": "计划台",
+  "name": "明序 · 计划台",
+  "short_name": "明序",
   "description": "分层计划、五级提醒、执行计时与规划建议",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#f6f7f9",
-  "theme_color": "#2563eb",
+  "background_color": "#f4f8f6",
+  "theme_color": "#0b7260",
   "lang": "zh-CN",
   "icons": [
     {

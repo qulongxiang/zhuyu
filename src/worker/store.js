@@ -91,6 +91,7 @@ const limiters = {
   captcha: createLimiter({ windowMs: 60000, max: 90, label: 'captcha' }),
   login: createLimiter({ windowMs: 10 * 60000, max: 12, label: 'login' }),
   register: createLimiter({ windowMs: 3600000, max: 8, label: 'register' }),
+  resetReq: createLimiter({ windowMs: 600000, max: 6, label: 'resetReq' }),
   heavy: createLimiter({ windowMs: 60000, max: 20, label: 'heavy' })
 };
 // 登录失败锁定：同一账号连续失败达到阈值后临时拒绝（不区分账号是否存在，避免枚举）
@@ -726,7 +727,7 @@ function restoreBackupFile(name, uid) {
   return { ok: true, restored: name, scope: 'current-account' };
 }
 
-const PUBLIC_API = new Set(['/api/auth/state', '/api/captcha', '/api/auth/register', '/api/auth/login']);
+const PUBLIC_API = new Set(['/api/auth/state', '/api/captcha', '/api/auth/register', '/api/auth/login', '/api/auth/reset-request']);
 
 async function handle(req, res) {
   const ip = normalizeIp(req.socket?.remoteAddress);
@@ -843,6 +844,27 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, username: acc.username });
   }
 
+  // ---------- 忘记密码：推送重置请求给管理员（未登录可用） ----------
+  // 账号不存在时返回同样的成功文案，避免借此枚举账号；同账号已有待处理请求时只更新时间，不刷屏。
+  if (method === 'POST' && p === '/api/auth/reset-request') {
+    const r = limiters.resetReq.check(ip);
+    if (!r.ok) { audit('RATE_LIMIT', ip, 'reset-request'); return send(res, 429, { error: '提交太频繁，请稍后再试' }); }
+    const b = await readBody(req);
+    const username = String(b.username || '').trim();
+    setAuditContext({ userId: null, username });
+    if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
+    const acc = accountByUsername(username);
+    if (acc) {
+      const pending = db.prepare("SELECT id FROM password_reset_requests WHERE user_id = ? AND status = 'pending'").get(acc.user_id);
+      if (pending) db.prepare("UPDATE password_reset_requests SET created_at = datetime('now') WHERE id = ?").run(pending.id);
+      else db.prepare('INSERT INTO password_reset_requests (id, user_id, username, status) VALUES (?, ?, ?, ?)')
+        .run(randomUUID(), acc.user_id, acc.username, 'pending');
+      setAuditContext({ userId: acc.user_id, username: acc.username });
+      audit('RESET_REQUEST', ip, `user=${acc.username}`);
+    }
+    return send(res, 200, { ok: true, message: '重置密码请求已推送给管理员，请等待管理员处理。' });
+  }
+
   // 以下接口需要登录
   const session = sessionFromReq(req);
   if (p.startsWith('/api/') && !PUBLIC_API.has(p)) {
@@ -916,6 +938,7 @@ async function handle(req, res) {
   // ---------- 登录日志 / 操作日志 ----------
   // 普通用户只能看自己的记录；管理员可用 scope=all 看全部。limit 上限 200 防止大响应。
   if (method === 'GET' && p === '/api/logs/events') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
     const category = url.searchParams.get('category') === 'login' ? 'login' : 'operation';
     const all = url.searchParams.get('scope') === 'all' && isAdmin(uid);
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 100));
@@ -960,9 +983,34 @@ async function handle(req, res) {
     if (def.length < 8) return send(res, 500, { error: '未配置默认重置密码' });
     db.prepare('UPDATE accounts SET password_hash = ? WHERE user_id = ?').run(hashPassword(def), targetId);
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+    // 管理员在列表中看到请求并去用户管理重置后，该请求自动归档，避免列表残留。
+    db.prepare("UPDATE password_reset_requests SET status = 'handled', handled_at = ?, handled_by = ? WHERE user_id = ? AND status = 'pending'")
+      .run(nowISO(), usernameOf(uid), targetId);
     audit('ADMIN_RESET_PWD', ip, `target=${target.username}`);
     scheduleBackup('admin-reset');
     return send(res, 200, { ok: true });
+  }
+
+  // ---------- 重置密码请求列表（仅管理员）：查看后到用户管理执行重置 ----------
+  if (method === 'GET' && p === '/api/admin/reset-requests') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const rows = db.prepare(`SELECT r.*, COALESCE(NULLIF(pr.nickname,''), r.username) AS nickname
+      FROM password_reset_requests r LEFT JOIN user_profiles pr ON pr.user_id = r.user_id
+      ORDER BY CASE r.status WHEN 'pending' THEN 0 ELSE 1 END, r.created_at DESC LIMIT 200`).all();
+    return send(res, 200, rows.map((r, i) => ({
+      no: i + 1, id: r.id, userId: r.user_id, username: r.username, nickname: r.nickname,
+      status: r.status, createdAt: r.created_at, handledAt: r.handled_at, handledBy: r.handled_by
+    })));
+  }
+  const resetReqMatch = p.match(/^\/api\/admin\/reset-requests\/([^/]+)\/handle$/);
+  if (method === 'POST' && resetReqMatch) {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const row = db.prepare('SELECT * FROM password_reset_requests WHERE id = ?').get(resetReqMatch[1]);
+    if (!row) return send(res, 404, { error: '请求不存在' });
+    db.prepare("UPDATE password_reset_requests SET status = 'handled', handled_at = ?, handled_by = ? WHERE id = ?")
+      .run(nowISO(), usernameOf(uid), row.id);
+    audit('ADMIN_HANDLE_RESET_REQ', ip, `target=${row.username}`);
+    return send(res, 200, { ok: true, status: 'handled' });
   }
 
   // ---------- 功能改进模块：所有人可见，提交人可改，超级账号可标记已解决 ----------
@@ -980,8 +1028,12 @@ async function handle(req, res) {
     const b = await readBody(req);
     const description = String(b.description || '').trim();
     const expected = String(b.expected || '').trim();
-    if (description.length < 4 || description.length > 600) return send(res, 400, { error: '问题描述需为 4–600 字' });
-    if (expected.length > 600) return send(res, 400, { error: '期望结果不能超过 600 字' });
+    if (description.length < 4 || description.length > 2000) return send(res, 400, { error: '问题描述需为 4–2000 字' });
+    if (expected.length > 2000) return send(res, 400, { error: '期望结果不能超过 2000 字' });
+    // 幂等：网络慢时用户重复点击，60 秒内同账号同内容只保留一条，直接返回已有记录。
+    const dup = db.prepare("SELECT id, description, expected FROM feature_requests WHERE user_id = ? AND created_at > datetime('now', '-60 second') ORDER BY created_at DESC LIMIT 5").all(uid)
+      .find((r) => vault.dec(r.description) === description && (vault.dec(r.expected) || '') === expected);
+    if (dup) return send(res, 200, { id: dup.id, duplicate: true });
     const id = randomUUID();
     db.prepare('INSERT INTO feature_requests (id, user_id, author, description, expected, status) VALUES (?, ?, ?, ?, ?, ?)')
       .run(id, uid, usernameOf(uid) || '我', vault.enc(description), expected ? vault.enc(expected) : null, 'open');
@@ -1007,8 +1059,8 @@ async function handle(req, res) {
     const b = await readBody(req);
     const description = String(b.description || '').trim();
     const expected = String(b.expected || '').trim();
-    if (description.length < 4 || description.length > 600) return send(res, 400, { error: '问题描述需为 4–600 字' });
-    if (expected.length > 600) return send(res, 400, { error: '期望结果不能超过 600 字' });
+    if (description.length < 4 || description.length > 2000) return send(res, 400, { error: '问题描述需为 4–2000 字' });
+    if (expected.length > 2000) return send(res, 400, { error: '期望结果不能超过 2000 字' });
     db.prepare('UPDATE feature_requests SET description = ?, expected = ? WHERE id = ?')
       .run(vault.enc(description), expected ? vault.enc(expected) : null, id);
     return send(res, 200, { ok: true });
@@ -1355,7 +1407,7 @@ function describeAction(p) {
   return '其他操作';
 }
 // 这些路径已有手工审计埋点或属于只读/查询，避免重复记录。
-const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/status|admin\/users\/|restore$)/;
+const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/status|admin\/users\/|admin\/reset-requests|restore$)/;
 
   // Web 标准 Request -> 原 handle(req, res) 的适配器；统一异常兜底与安全头。
   async function handleRequest(request) {

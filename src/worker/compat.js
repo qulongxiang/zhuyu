@@ -49,7 +49,7 @@ export class SqlDb {
 export const DB_TABLES = [
 	'kv', 'accounts', 'users', 'sessions', 'user_profiles', 'feature_requests',
 	'backlog_items', 'ai_analyses', 'plans', 'tasks', 'task_steps',
-	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs'
+	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs', 'password_reset_requests'
 ];
 
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
@@ -228,7 +228,7 @@ export function createLimiter({ windowMs, max, label }) {
 
 // 审计同时写入 Workers 日志与 event_logs 表；查询接口只暴露本账号（管理员可选全部）。
 // 高频安全噪音只进日志不落库，避免限流触发时把日志表刷爆并放大 D1 写入量。
-const LOGIN_EVENTS = new Set(['REGISTER', 'LOGIN_OK', 'LOGIN_FAIL', 'LOCKED', 'LOGOUT', 'PASSWORD_CHANGE', 'ADMIN_RESET_PWD']);
+const LOGIN_EVENTS = new Set(['REGISTER', 'LOGIN_OK', 'LOGIN_FAIL', 'LOCKED', 'LOGOUT', 'PASSWORD_CHANGE', 'ADMIN_RESET_PWD', 'RESET_REQUEST']);
 const SKIP_PERSIST = new Set(['RATE_LIMIT', 'BAD_HOST', 'BAD_ORIGIN', 'OVERSIZE_BODY', 'FORBIDDEN_OPS']);
 export function createAudit(db) {
 	const noisy = new Set(['LOGIN_FAIL', 'RATE_LIMIT', 'BAD_HOST', 'BAD_ORIGIN', 'LOCKED', 'OVERSIZE_BODY']);
@@ -348,6 +348,14 @@ CREATE TABLE IF NOT EXISTS event_logs (
   event TEXT NOT NULL, detail TEXT, ip TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- 忘记密码：未登录用户提交重置请求，管理员在用户管理模块查看后再执行重置。
+CREATE TABLE IF NOT EXISTS password_reset_requests (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, username TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'handled')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  handled_at TEXT, handled_by TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_reset_req_status ON password_reset_requests(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_logs_user ON event_logs(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_logs_cat ON event_logs(category, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_plan ON tasks(plan_id, status);
