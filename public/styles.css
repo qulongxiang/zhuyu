@@ -194,6 +194,17 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 .sub-head h3 { font-size: var(--t-3); }
 .sub-head .muted { font-size: var(--t-1); flex: 1; min-width: 180px; }
 
+/* 折叠隐藏菜单：重置密码请求默认收起，存在待处理请求时按钮显示通知徽标 */
+.collapse-box { margin: var(--sp-4) 0 var(--sp-2); border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); overflow: hidden; }
+.collapse-toggle { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 48px; padding: 10px 14px; border: none; background: transparent; text-align: left; font-size: var(--t-3); font-weight: 600; color: var(--ink); }
+.collapse-toggle:hover { background: var(--surface-3); }
+.collapse-toggle[aria-expanded="true"] .collapse-caret { transform: rotate(90deg); }
+.collapse-caret { display: inline-block; font-family: var(--font-mono); font-size: var(--t-4); color: var(--accent); transition: transform var(--dur-fast) ease; }
+.collapse-hint { flex: 1; text-align: right; font-size: var(--t-1); }
+.notify-badge { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 6px; border-radius: var(--r-pill); background: var(--danger); color: #fff; font-family: var(--font-mono); font-size: var(--t-1); font-weight: 700; }
+.collapse-toggle.has-notify .collapse-label { color: var(--danger); }
+.collapse-panel { padding: 0 14px 14px; border-top: 1px solid var(--line); }
+
 /* 今日焦点条：记忆点 —— 大号等宽数字 + 进度环 */
 .focus-bar { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: var(--sp-4); margin-top: var(--sp-4); padding: 18px 22px; border-radius: var(--r-md); background: linear-gradient(105deg, var(--surface-3), #f6fbf9 70%); border: 1px solid var(--line); }
 .focus-rate { display: flex; flex-direction: column; border-right: 1px solid var(--line-strong); padding-right: var(--sp-4); min-width: 132px; }
@@ -301,11 +312,12 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 .data-table .no { font-family: var(--font-mono); color: var(--accent); font-weight: 700; }
 .data-table .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .data-table button { min-height: 34px; padding: 4px 10px; font-size: var(--t-1); margin: 2px 4px 2px 0; }
-/* 功能改进：固定列宽，期望结果恰为问题描述的一半，操作列完整容纳三个按钮 */
+/* 功能改进：colgroup 全百分比且合计 100%，避免 fixed 布局把剩余宽度回分给固定列；
+   操作列由约 22% 收窄到 17%（约四分之一），腾出的宽度按 2:1 加到问题描述(38%)与期望结果(19%)，按钮同步收紧保证三个按钮同排 */
 .request-table { table-layout: fixed; min-width: 920px; }
 .request-table .cell-long { min-width: 0; max-width: none; }
-.request-table td:last-child { white-space: nowrap; }
-.request-table button { margin: 2px 3px 2px 0; padding: 4px 9px; }
+.request-table td:last-child, .request-table th:last-child { white-space: nowrap; padding-left: 8px; padding-right: 8px; }
+.request-table button { margin: 2px 2px 2px 0; padding: 4px 6px; font-size: var(--t-1); letter-spacing: -.02em; }
 .cell-long { min-width: 220px; max-width: 420px; }
 .long-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; line-height: 1.7; }
 .long-toggle { border: none; background: transparent; color: var(--accent); font-size: var(--t-1); font-weight: 600; padding: 6px 0; min-height: 32px; }

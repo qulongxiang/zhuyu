@@ -10,7 +10,23 @@ const fmtDur = (s) => {
   return h > 0 ? `${h}:${pad(Math.floor((s % 3600) / 60))}:${pad(s % 60)}` : `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
 };
 const clockOf = (iso) => { const d = new Date(iso); return `${pad(d.getHours())}:${pad(d.getMinutes())}`; };
-const fmtTime = (iso) => iso ? String(iso).replace('T', ' ').slice(0, 16) : '—';
+// 时间统一按北京时间（Asia/Shanghai）展示：后端存 UTC（ISO 带 Z，或 SQLite datetime('now') 无时区），
+// 前端一律换算，避免日志 / 登录时间与实际北京时间差 8 小时。
+const CN_FMT = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', hourCycle: 'h23', hour12: false,
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit'
+});
+const fmtTime = (iso) => {
+  if (!iso) return '—';
+  let s = String(iso).trim();
+  // 无时区标记来自 SQLite datetime('now')，基准为 UTC，补 Z 后交由 Intl 换算北京时间
+  if (!/([Zz]|[+-]\d{2}:?\d{2})$/.test(s)) s = s.replace(' ', 'T') + 'Z';
+  const d = new Date(s);
+  if (Number.isNaN(d.getTime())) return String(iso).replace('T', ' ').slice(0, 16);
+  const parts = {};
+  for (const x of CN_FMT.formatToParts(d)) parts[x.type] = x.value;
+  return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+};
 
 let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [] };
 let caps = { requests: false, admin: false, logs: false, resetReq: false };
@@ -26,7 +42,7 @@ function clearBusy() {
 document.addEventListener('click', (e) => {
   if (!(e.target instanceof Element)) return;
   const b = e.target.closest('button');
-  if (!b || b.disabled || b.classList.contains('is-busy')) return;
+  if (!b || b.disabled || b.classList.contains('is-busy') || b.classList.contains('collapse-toggle')) return;
   b.classList.add('is-busy');
   clearTimeout(b._busyTimer);
   b._busyTimer = setTimeout(() => b.classList.remove('is-busy'), 1200);
@@ -376,9 +392,10 @@ function renderHeaderNav() {
     b.onclick = () => { target.hidden = false; target.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
     nav.appendChild(b);
   };
+  // 与页面模块顺序一致：用户管理 → 日志 → 功能改进
   if (caps.admin) add('用户管理', $('adminSection'));
-  if (caps.requests) add('功能改进', $('requestSection'));
   if (caps.logs) add('日志', $('logSection'));
+  if (caps.requests) add('功能改进', $('requestSection'));
 }
 
 async function loadUsers() {
@@ -389,7 +406,7 @@ async function loadUsers() {
       <td class="no">${u.no}</td><td class="mono">${esc(u.username)}</td><td>${esc(u.nickname)}</td>
       <td class="mono">${esc(fmtTime(u.lastLoginAt))}</td>
       <td><span class="badge ${u.role === 'admin' ? 'badge-admin' : 'badge-user'}">${u.role === 'admin' ? '管理员' : '普通用户'}</span></td>
-      <td>${u.isSuper ? '<span class="muted">超级账号</span>' : `<button data-role="${esc(u.userId)}" data-cur="${esc(u.role)}">${u.role === 'admin' ? '取消管理员' : '设为管理员'}</button>`}<button data-reset="${esc(u.userId)}">重置密码</button></td>
+      <td>${u.isSuper ? '<span class="muted">超级账号</span>' : `<button data-role="${esc(u.userId)}" data-cur="${esc(u.role)}">${u.role === 'admin' ? '取消管理员' : '设为管理员'}</button>`}<button data-reset="${esc(u.userId)}">重置密码</button>${u.canDelete ? `<button class="danger-ghost" data-del-user="${esc(u.userId)}" data-name="${esc(u.username)}">删除账号</button>` : ''}</td>
     </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无用户</td></tr>';
     $('userTable').querySelectorAll('button[data-role]').forEach((b) => {
       b.onclick = async () => {
@@ -404,14 +421,40 @@ async function loadUsers() {
         catch (e) { alert(e.message); }
       };
     });
+    // 删除账号：仅超级账号可见，删除后该账号凭证、会话与业务数据一并清除
+    $('userTable').querySelectorAll('button[data-del-user]').forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm(`确定删除账号「${b.dataset.name}」？删除后该账号无法再登录，其数据将一并清除。`)) return;
+        try { await api(`/api/admin/users/${b.dataset.delUser}/delete`, 'POST', {}); alert('账号已删除'); await loadUsers(); await loadResetRequests(); }
+        catch (e) { alert(e.message); }
+      };
+    });
   } catch (e) { $('userTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
-// 管理员：查看用户提交的重置密码请求，处理请到用户列表执行重置
+// 管理员：重置密码请求默认收起为隐藏菜单，有待处理请求时在菜单上显示数量通知，点击后展开列表
+function toggleResetReqPanel(force) {
+  const panel = $('resetReqPanel');
+  const btn = $('resetReqToggle');
+  const open = typeof force === 'boolean' ? force : panel.hidden;
+  panel.hidden = !open;
+  btn.setAttribute('aria-expanded', String(open));
+  if (open) loadResetRequests();
+}
+$('resetReqToggle').onclick = () => toggleResetReqPanel();
+function renderResetReqNotice() {
+  const pending = (state.resetRequests || []).filter((r) => r.status === 'pending').length;
+  const badge = $('resetReqBadge');
+  badge.hidden = pending === 0;
+  badge.textContent = String(pending);
+  $('resetReqToggle').classList.toggle('has-notify', pending > 0);
+  $('resetReqHint').textContent = pending > 0 ? `有 ${pending} 条待处理请求，点击展开` : '暂无待处理请求';
+}
 async function loadResetRequests() {
   if (!caps.resetReq) return;
   try {
     state.resetRequests = await api('/api/admin/reset-requests');
+    renderResetReqNotice();
     $('resetReqTable').innerHTML = state.resetRequests.map((r) => `<tr>
       <td class="no">${r.no}</td><td class="mono">${esc(r.username)}</td><td>${esc(r.nickname)}</td>
       <td class="mono">${esc(fmtTime(r.createdAt))}</td>
@@ -431,7 +474,7 @@ async function loadResetRequests() {
         if (row) { row.focus(); row.style.outline = '2px solid var(--accent)'; }
       };
     });
-  } catch (e) { $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
+  } catch (e) { $('resetReqHint').textContent = '请求列表加载失败，点击重试'; $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
 // 功能改进编辑：复用上方表单，问题描述与期望结果都可修改，不再用弹窗只改一项
@@ -462,11 +505,15 @@ async function loadRequests() {
       <td class="no">${r.no}</td><td>${esc(r.author)}${r.mine ? ' <span class="muted">(我)</span>' : ''}</td>
       <td class="cell-long">${longCell(r.description)}</td><td class="cell-long">${longCell(r.expected || '—')}</td>
       <td><span class="badge ${r.status === 'resolved' ? 'badge-resolved' : 'badge-open'}">${r.status === 'resolved' ? '已解决' : '待处理'}</span></td>
-      <td>${r.canResolve ? `<button data-resolve="${esc(r.id)}">已解决</button>` : ''}${r.canEdit ? `<button data-edit="${esc(r.id)}">编辑</button><button data-del-req="${esc(r.id)}">删除</button>` : ''}</td>
+      <td>${r.canResolve ? `<button data-resolve="${esc(r.id)}">已解决</button>` : ''}${r.canActivate ? `<button data-activate="${esc(r.id)}">激活</button>` : ''}${r.canEdit ? `<button data-edit="${esc(r.id)}">编辑</button><button data-del-req="${esc(r.id)}">删除</button>` : ''}</td>
     </tr>`).join('') || '<tr><td colspan="6" class="muted">还没有改进建议，欢迎提交第一条</td></tr>';
     bindLongToggles($('requestTable'));
     $('requestTable').querySelectorAll('button[data-resolve]').forEach((b) => {
       b.onclick = async () => { try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); } };
+    });
+    // 激活：验证已解决的建议未实际解决时，退回未解决态，按钮与状态恢复一致
+    $('requestTable').querySelectorAll('button[data-activate]').forEach((b) => {
+      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.activate}/activate`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); } };
     });
     $('requestTable').querySelectorAll('button[data-edit]').forEach((b) => {
       b.onclick = () => enterReqEdit(b.dataset.edit);
@@ -794,7 +841,8 @@ const EVENT_NAMES = {
   REGISTER: '注册账号', LOGIN_OK: '登录成功', LOGIN_FAIL: '登录失败',
   LOCKED: '账号临时锁定', LOGOUT: '退出登录', PASSWORD_CHANGE: '修改密码',
   ADMIN_RESET_PWD: '重置密码', ADMIN_ROLE: '调整管理员权限', RESTORE: '恢复备份',
-  RESET_REQUEST: '申请重置密码', ADMIN_HANDLE_RESET_REQ: '处理重置密码请求'
+  RESET_REQUEST: '申请重置密码', ADMIN_HANDLE_RESET_REQ: '处理重置密码请求',
+  ADMIN_DELETE_USER: '删除账号'
 };
 let logCategory = 'login';
 async function loadLogs() {
@@ -853,6 +901,8 @@ async function enterApp() {
   $('adminSection').hidden = !caps.admin;
   $('logSection').hidden = !caps.logs;
   $('logAllWrap').hidden = !caps.logs;
+  $('resetReqBox').hidden = !caps.resetReq;
+  toggleResetReqPanel(false);
   // 管理员默认查看全部账号的操作记录，避免只看到自己而误以为日志没有更新
   if (caps.logs) $('logAll').checked = true;
   renderHeaderNav();

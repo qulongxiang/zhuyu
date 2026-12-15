@@ -319,6 +319,25 @@ function touchLogin(uid) {
   ensureProfile(uid, usernameOf(uid));
   db.prepare('UPDATE user_profiles SET last_login_at = ? WHERE user_id = ?').run(nowISO(), uid);
 }
+// 删除账号的级联清理：按外键依赖顺序先清子表再删凭证本体。
+// 用子查询定位归属数据，避免拼接可变长 IN 列表；写语句由 SqlDb 自动镜像到 D1。
+function deleteAccountCascade(targetId) {
+  const owned = 'SELECT id FROM tasks WHERE plan_id IN (SELECT id FROM plans WHERE user_id = ?) OR user_id = ?';
+  db.prepare(`DELETE FROM task_steps WHERE task_id IN (${owned})`).run(targetId, targetId);
+  db.prepare(`DELETE FROM logs WHERE task_id IN (${owned})`).run(targetId, targetId);
+  db.prepare(`DELETE FROM reminders WHERE task_id IN (${owned})`).run(targetId, targetId);
+  db.prepare('DELETE FROM tasks WHERE plan_id IN (SELECT id FROM plans WHERE user_id = ?) OR user_id = ?').run(targetId, targetId);
+  db.prepare('DELETE FROM ai_analyses WHERE backlog_id IN (SELECT id FROM backlog_items WHERE user_id = ?)').run(targetId);
+  db.prepare('UPDATE plans SET parent_id = NULL WHERE user_id = ?').run(targetId);
+  db.prepare('DELETE FROM plans WHERE user_id = ?').run(targetId);
+  db.prepare('DELETE FROM backlog_items WHERE user_id = ?').run(targetId);
+  for (const table of ['suggestions', 'snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions']) {
+    db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(targetId);
+  }
+  db.prepare('DELETE FROM accounts WHERE user_id = ?').run(targetId);
+  db.prepare('DELETE FROM user_profiles WHERE user_id = ?').run(targetId);
+  db.prepare('DELETE FROM users WHERE id = ?').run(targetId);
+}
 function authState(req) {
   const session = sessionFromReq(req);
   const anyAccount = db.prepare('SELECT count(*) AS n FROM accounts').get().n > 0;
@@ -973,7 +992,9 @@ async function handle(req, res) {
     return send(res, 200, rows.map((r, i) => ({
       no: i + 1, userId: r.user_id, username: r.username, nickname: r.nickname,
       role: isSuper(r.user_id) ? 'admin' : r.role,
-      lastLoginAt: r.last_login_at || null, isSuper: isSuper(r.user_id)
+      lastLoginAt: r.last_login_at || null, isSuper: isSuper(r.user_id),
+      // 删除权限仅超级账号拥有，且不可删除自己或另一个超级账号
+      canDelete: isSuper(uid) && !isSuper(r.user_id) && r.user_id !== uid
     })));
   }
   const adminMatch = p.match(/^\/api\/admin\/users\/([^/]+)\/(role|reset-password)$/);
@@ -1000,6 +1021,20 @@ async function handle(req, res) {
       .run(nowISO(), usernameOf(uid), targetId);
     audit('ADMIN_RESET_PWD', ip, `target=${target.username}`);
     scheduleBackup('admin-reset');
+    return send(res, 200, { ok: true });
+  }
+  // 删除账号（仅超级账号）：凭证、会话与该账号业务数据一并清除，删除后系统内不再有此账号，无法登录
+  const delUserMatch = p.match(/^\/api\/admin\/users\/([^/]+)\/delete$/);
+  if (method === 'POST' && delUserMatch) {
+    if (!isSuper(uid)) return send(res, 403, { error: '只有超级账号可以删除账号' });
+    const targetId = delUserMatch[1];
+    const target = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(targetId);
+    if (!target) return send(res, 404, { error: '用户不存在' });
+    if (isSuper(targetId) || targetId === uid) return send(res, 400, { error: '超级账号不可删除' });
+    deleteAccountCascade(targetId);
+    clearLoginFail(`u:${String(target.username).toLowerCase()}`);
+    audit('ADMIN_DELETE_USER', ip, `target=${target.username}`);
+    scheduleBackup('admin-delete-user');
     return send(res, 200, { ok: true });
   }
 
@@ -1033,6 +1068,7 @@ async function handle(req, res) {
       description: vault.dec(r.description), expected: vault.dec(r.expected),
       status: r.status, createdAt: r.created_at, resolvedAt: r.resolved_at,
       mine: r.user_id === uid, canResolve: isSuper(uid) && r.status !== 'resolved',
+      canActivate: isSuper(uid) && r.status === 'resolved',
       canEdit: (r.user_id === uid || isAdmin(uid)) && r.status !== 'resolved'
     })));
   }
@@ -1051,7 +1087,7 @@ async function handle(req, res) {
       .run(id, uid, usernameOf(uid) || '我', vault.enc(description), expected ? vault.enc(expected) : null, 'open');
     return send(res, 201, { id });
   }
-  const reqMatch = p.match(/^\/api\/requests\/([^/]+)\/(update|delete|resolve)$/);
+  const reqMatch = p.match(/^\/api\/requests\/([^/]+)\/(update|delete|resolve|activate)$/);
   if (method === 'POST' && reqMatch) {
     const [, id, action] = reqMatch;
     const row = db.prepare('SELECT * FROM feature_requests WHERE id = ?').get(id);
@@ -1061,6 +1097,13 @@ async function handle(req, res) {
       db.prepare("UPDATE feature_requests SET status = 'resolved', resolved_at = ?, resolved_by = ? WHERE id = ?")
         .run(nowISO(), usernameOf(uid), id);
       return send(res, 200, { ok: true, status: 'resolved' });
+    }
+    // 激活：验证已解决的建议未真正解决时退回未解决态，状态、可编辑性与按钮同步恢复
+    if (action === 'activate') {
+      if (!isSuper(uid)) return send(res, 403, { error: '只有超级账号可以激活建议' });
+      if (row.status !== 'resolved') return send(res, 400, { error: '该建议不是已解决状态' });
+      db.prepare("UPDATE feature_requests SET status = 'open', resolved_at = NULL, resolved_by = NULL WHERE id = ?").run(id);
+      return send(res, 200, { ok: true, status: 'open' });
     }
     if (row.user_id !== uid && !isAdmin(uid)) return send(res, 403, { error: '只有提交人可以修改这条建议' });
     if (row.status === 'resolved') return send(res, 400, { error: '已解决的建议不能修改' });
@@ -1407,6 +1450,7 @@ const ACTION_RULES = [
   [/^\/api\/requests\/[^/]+\/update$/, '修改功能改进建议'],
   [/^\/api\/requests\/[^/]+\/delete$/, '删除功能改进建议'],
   [/^\/api\/requests\/[^/]+\/resolve$/, '标记建议已解决'],
+  [/^\/api\/requests\/[^/]+\/activate$/, '激活功能改进建议'],
   [/^\/api\/account\/nickname$/, '修改昵称'],
   [/^\/api\/backup$/, '创建备份'],
   [/^\/api\/export$/, '导出加密备份'],

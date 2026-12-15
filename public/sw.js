@@ -1,6 +1,6 @@
 // 【模块：Service Worker】PWA 离线外壳。网络优先、离线回退缓存；
 // /api/* 永不缓存，避免验证码与业务数据被旧响应污染。版本升级时通知页面刷新。
-const CACHE = 'plan-timer-v15';
+const CACHE = 'plan-timer-v16';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {

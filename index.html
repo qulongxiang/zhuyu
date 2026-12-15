@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=15" />
+  <link rel="stylesheet" href="/styles.css?v=16" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -265,12 +265,35 @@
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>用户管理</h2><span class="panel-caption">权限与密码维护</span></div></div>
         <button id="refreshUsers" class="btn-ghost small">刷新</button>
       </div>
-      <div class="sub-head"><h3>重置密码请求</h3><span class="muted">查看请求后，在下方用户列表对相应账号执行「重置密码」。</span><button id="refreshResetReq" class="btn-ghost small">刷新</button></div>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>申请时间</th><th>状态</th><th>操作</th></tr></thead><tbody id="resetReqTable"></tbody></table></div>
+      <!-- 重置密码请求：默认收起的隐藏菜单，存在待处理请求时按钮显示通知徽标 -->
+      <div class="collapse-box" id="resetReqBox">
+        <button type="button" class="collapse-toggle" id="resetReqToggle" aria-expanded="false">
+          <span class="collapse-caret">›</span><span class="collapse-label">重置密码请求</span>
+          <span class="notify-badge" id="resetReqBadge" hidden>0</span>
+          <span class="muted collapse-hint" id="resetReqHint">暂无待处理请求</span>
+        </button>
+        <div class="collapse-panel" id="resetReqPanel" hidden>
+          <div class="sub-head"><h3>请求列表</h3><span class="muted">查看请求后，在下方用户列表对相应账号执行「重置密码」。</span><button id="refreshResetReq" class="btn-ghost small">刷新</button></div>
+          <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>申请时间</th><th>状态</th><th>操作</th></tr></thead><tbody id="resetReqTable"></tbody></table></div>
+        </div>
+      </div>
       <div class="sub-head"><h3>全部用户</h3></div>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>最近登录</th><th>权限</th><th>操作</th></tr></thead><tbody id="userTable"></tbody></table></div>
     </section>
 
+    <!-- 日志：登录日志与操作日志，仅管理员可见 -->
+    <section class="panel" id="logSection" hidden>
+      <div class="panel-head">
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>日志</h2><span class="panel-caption">登录与操作留痕</span></div></div>
+        <div class="head-tools">
+          <button id="logTabLogin" class="btn-ghost small active">登录日志</button>
+          <button id="logTabOperation" class="btn-ghost small">操作日志</button>
+          <button id="logRefresh" class="btn-ghost small">刷新</button>
+          <label id="logAllWrap" class="log-all" hidden><input type="checkbox" id="logAll" /> 全部账号</label>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>账号</th><th>事件</th><th>详情</th><th>IP</th></tr></thead><tbody id="logTable"></tbody></table></div>
+    </section>
     <!-- 功能改进 -->
     <section class="panel" id="requestSection">
       <div class="panel-head">
@@ -283,7 +306,7 @@
         <div class="form-actions"><button type="submit" id="reqSubmit" class="primary">提交建议</button><button type="button" id="cancelEditReq" class="ghost" hidden>取消编辑</button></div>
       </form>
       <div class="table-wrap"><table class="data-table request-table">
-        <colgroup><col style="width:56px" /><col style="width:120px" /><col style="width:34%" /><col style="width:17%" /><col style="width:96px" /><col style="width:216px" /></colgroup>
+        <colgroup><col style="width:5%" /><col style="width:11%" /><col style="width:38%" /><col style="width:19%" /><col style="width:10%" /><col style="width:17%" /></colgroup>
         <thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody>
       </table></div>
     </section>
@@ -300,21 +323,8 @@
       </div>
     </section>
 
-    <!-- 日志：登录日志与操作日志，仅管理员可见 -->
-    <section class="panel" id="logSection" hidden>
-      <div class="panel-head">
-        <div class="panel-heading"><i class="panel-bar"></i><div><h2>日志</h2><span class="panel-caption">登录与操作留痕</span></div></div>
-        <div class="head-tools">
-          <button id="logTabLogin" class="btn-ghost small active">登录日志</button>
-          <button id="logTabOperation" class="btn-ghost small">操作日志</button>
-          <button id="logRefresh" class="btn-ghost small">刷新</button>
-          <label id="logAllWrap" class="log-all" hidden><input type="checkbox" id="logAll" /> 全部账号</label>
-        </div>
-      </div>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>账号</th><th>事件</th><th>详情</th><th>IP</th></tr></thead><tbody id="logTable"></tbody></table></div>
-    </section>
   </main>
 
-  <script src="/app.js?v=15"></script>
+  <script src="/app.js?v=16"></script>
 </body>
 </html>
