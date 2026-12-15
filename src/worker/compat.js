@@ -49,7 +49,7 @@ export class SqlDb {
 export const DB_TABLES = [
 	'kv', 'accounts', 'users', 'sessions', 'user_profiles', 'feature_requests',
 	'backlog_items', 'ai_analyses', 'plans', 'tasks', 'task_steps',
-	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas'
+	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs'
 ];
 
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
@@ -226,14 +226,32 @@ export function createLimiter({ windowMs, max, label }) {
 	};
 }
 
-// 云端审计写入 Workers 日志（Observability 已开启），不落盘、不写业务明文。
-export function createAudit() {
+// 审计同时写入 Workers 日志与 event_logs 表；查询接口只暴露本账号（管理员可选全部）。
+// 高频安全噪音只进日志不落库，避免限流触发时把日志表刷爆并放大 D1 写入量。
+const LOGIN_EVENTS = new Set(['REGISTER', 'LOGIN_OK', 'LOGIN_FAIL', 'LOCKED', 'LOGOUT', 'PASSWORD_CHANGE', 'ADMIN_RESET_PWD']);
+const SKIP_PERSIST = new Set(['RATE_LIMIT', 'BAD_HOST', 'BAD_ORIGIN', 'OVERSIZE_BODY', 'FORBIDDEN_OPS']);
+export function createAudit(db) {
 	const noisy = new Set(['LOGIN_FAIL', 'RATE_LIMIT', 'BAD_HOST', 'BAD_ORIGIN', 'LOCKED', 'OVERSIZE_BODY']);
-	return function audit(event, ip, detail = '') {
-		const line = `${new Date().toISOString()} [${event}] ip=${ip} ${detail}`;
+	let context = { userId: null, username: null };
+	let writeCount = 0;
+	function setAuditContext(c) { context = c || { userId: null, username: null }; }
+	function audit(event, ip, detail = '') {
+		const line = `${new Date().toISOString()} [${event}] ip=${String(ip || '').slice(0, 64)} ${String(detail).slice(0, 240)}`;
 		if (noisy.has(event)) console.warn('[安全]', line);
 		else console.log('[审计]', line);
-	};
+		if (SKIP_PERSIST.has(event)) return;
+		try {
+			db.prepare('INSERT INTO event_logs (id, user_id, username, category, event, detail, ip) VALUES (?, ?, ?, ?, ?, ?, ?)')
+				.run(randomUUID(), context.userId, context.username,
+					LOGIN_EVENTS.has(event) ? 'login' : 'operation',
+					String(event).slice(0, 64), String(detail).slice(0, 240), String(ip || '').slice(0, 64));
+			// 每 200 条清理一次 90 天前的记录，避免日志表无限增长拖慢查询与 D1 同步。
+			if (++writeCount % 200 === 0) {
+				db.prepare("DELETE FROM event_logs WHERE created_at < datetime('now', '-90 day')").run();
+			}
+		} catch (e) { /* 日志写入失败不影响主流程 */ }
+	}
+	return { audit, setAuditContext };
 }
 
 export function publicError(err, fallback) {
@@ -323,6 +341,15 @@ CREATE TABLE IF NOT EXISTS snapshots (
 CREATE TABLE IF NOT EXISTS captchas (
   id TEXT PRIMARY KEY, code TEXT NOT NULL, expires_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0
 );
+-- 账号维度审计日志：登录日志（login）与操作日志（operation），与任务事件表 logs 分开。
+CREATE TABLE IF NOT EXISTS event_logs (
+  id TEXT PRIMARY KEY, user_id TEXT, username TEXT,
+  category TEXT NOT NULL CHECK (category IN ('login', 'operation')),
+  event TEXT NOT NULL, detail TEXT, ip TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_event_logs_user ON event_logs(user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_event_logs_cat ON event_logs(category, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_plan ON tasks(plan_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_scheduled ON tasks(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_reminders_trigger ON reminders(trigger_at, status);

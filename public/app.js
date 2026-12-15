@@ -601,6 +601,34 @@ $('importBtn').onclick = async () => {
   } catch (e) { alert(e.message); }
 };
 $('backupNow').onclick = async () => { try { await api('/api/backup', 'POST', {}); await loadBackups(); alert('已生成备份'); } catch (e) { alert(e.message); } };
+// ---------- 登录日志 / 操作日志 ----------
+// 后端事件码 -> 中文名；自动记录的业务动作已是中文，原样显示。
+const EVENT_NAMES = {
+  REGISTER: '注册账号', LOGIN_OK: '登录成功', LOGIN_FAIL: '登录失败',
+  LOCKED: '账号临时锁定', LOGOUT: '退出登录', PASSWORD_CHANGE: '修改密码',
+  ADMIN_RESET_PWD: '重置密码', ADMIN_ROLE: '调整管理员权限', RESTORE: '恢复备份'
+};
+let logCategory = 'login';
+async function loadLogs() {
+  const all = $('logAll').checked && state.account?.isAdmin ? '&scope=all' : '';
+  try {
+    const r = await api(`/api/logs/events?category=${logCategory}${all}`);
+    $('logTable').innerHTML = r.items.length
+      ? r.items.map((x) => `<tr><td class="mono">${esc(fmtTime(x.createdAt))}</td><td>${esc(x.username || '—')}</td><td>${esc(EVENT_NAMES[x.event] || x.event)}</td><td class="muted">${esc(x.detail || '')}</td><td class="mono">${esc(x.ip || '')}</td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+  } catch (e) { $('logTable').innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`; }
+}
+function switchLogTab(cat) {
+  logCategory = cat;
+  $('logTabLogin').classList.toggle('active', cat === 'login');
+  $('logTabOperation').classList.toggle('active', cat === 'operation');
+  loadLogs();
+}
+$('logTabLogin').onclick = () => switchLogTab('login');
+$('logTabOperation').onclick = () => switchLogTab('operation');
+$('logRefresh').onclick = () => loadLogs();
+$('logAll').onchange = () => loadLogs();
+
 async function loadAiStatus() {
   try {
     const s = await api('/api/ai/status');
@@ -625,6 +653,8 @@ async function enterApp() {
   await loadReminders(); await loadBackups(); await loadAiStatus();
   if (state.account?.isAdmin) await loadUsers();
   await loadRequests();
+  $('logAllWrap').hidden = !state.account?.isAdmin;
+  await loadLogs();
   revealSections();
 }
 

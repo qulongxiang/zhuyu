@@ -17,7 +17,7 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const db = new SqlDb(ctx.storage.sql);
 const vault = createVault(db);
 const hostGate = createHostGate(env);
-const audit = createAudit();
+const { audit, setAuditContext } = createAudit(db);
 let lastUid = null;
 
 // ---------- D1 持久化（数据库名 zzy，binding: DB） ----------
@@ -106,6 +106,11 @@ function noteLoginFail(key) {
   const rec = loginFails.get(key);
   const count = rec && rec.until > now ? rec.count + 1 : 1;
   loginFails.set(key, { count, until: count >= LOGIN_FAIL_MAX ? now + LOGIN_LOCK_MS : now + 600000 });
+  // Map 无上限会被大量伪造账号名撑大内存（DO 常驻），超过阈值时清理过期项及最早项。
+  if (loginFails.size > 1000) {
+    for (const [k, v] of loginFails) if (v.until <= now) loginFails.delete(k);
+    while (loginFails.size > 500) loginFails.delete(loginFails.keys().next().value);
+  }
   return count;
 }
 function clearLoginFail(key) { loginFails.delete(key); }
@@ -731,6 +736,7 @@ async function handle(req, res) {
   const p = url.pathname;
   const method = req.method;
   applySecurityHeaders(res, p.startsWith('/api/'));
+  setAuditContext(null);
 
   // 1) 主机头白名单：阻断 DNS rebinding / 任意 Host 探测
   if (!hostGate.hostOk(req.headers.host)) {
@@ -801,6 +807,7 @@ async function handle(req, res) {
     db.prepare('UPDATE user_profiles SET nickname = ?, last_login_at = ? WHERE user_id = ?').run(nickname, nowISO(), userId);
     const token = createSession(userId);
     setCookie(res, token);
+    setAuditContext({ userId, username });
     audit('REGISTER', ip, `user=${username}`);
     scheduleBackup('register');
     return send(res, 200, { ok: true, username, nickname, userId });
@@ -811,6 +818,7 @@ async function handle(req, res) {
     if (!l.ok) { audit('RATE_LIMIT', ip, 'login'); return send(res, 429, { error: '尝试次数过多，请稍后再试' }); }
     const b = await readBody(req);
     const username = String(b.username || '').trim();
+    setAuditContext({ userId: null, username });
     const failKey = `u:${username.toLowerCase()}`;
     if (loginLocked(failKey)) {
       audit('LOCKED', ip, `user=${username}`);
@@ -830,6 +838,7 @@ async function handle(req, res) {
     const token = createSession(acc.user_id);
     touchLogin(acc.user_id);
     setCookie(res, token);
+    setAuditContext({ userId: acc.user_id, username: acc.username });
     audit('LOGIN_OK', ip, `user=${username}`);
     return send(res, 200, { ok: true, username: acc.username });
   }
@@ -842,6 +851,8 @@ async function handle(req, res) {
 
   if (method === 'POST' && p === '/api/auth/logout') {
     if (session) db.prepare('DELETE FROM sessions WHERE token = ?').run(session.token);
+    if (session) setAuditContext({ userId: session.userId, username: usernameOf(session.userId) });
+    audit('LOGOUT', ip, session ? `user=${usernameOf(session.userId)}` : '');
     clearCookie(res);
     return send(res, 200, { ok: true });
   }
@@ -892,6 +903,7 @@ async function handle(req, res) {
   // 需要登录的接口已在上方拦截；此处 session 必然存在，用可选链兜底防止异常请求导致进程崩溃
   const uid = session?.userId || null;
   lastUid = uid;
+  setAuditContext(uid ? { userId: uid, username: usernameOf(uid) } : null);
   // 云端快照按账号隔离，不再区分本机/局域网
   const HEAVY_API = new Set(['/api/backup', '/api/restore', '/api/export', '/api/import', '/api/suggestions/refresh']);
   if (HEAVY_API.has(p)) {
@@ -900,6 +912,22 @@ async function handle(req, res) {
   }
   if (method === 'GET' && p === '/api/status') return send(res, 200, { locked: false, hasPassword: true });
   if (method === 'GET' && p === '/api/bootstrap') return send(res, 200, bootstrap(uid));
+
+  // ---------- 登录日志 / 操作日志 ----------
+  // 普通用户只能看自己的记录；管理员可用 scope=all 看全部。limit 上限 200 防止大响应。
+  if (method === 'GET' && p === '/api/logs/events') {
+    const category = url.searchParams.get('category') === 'login' ? 'login' : 'operation';
+    const all = url.searchParams.get('scope') === 'all' && isAdmin(uid);
+    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+    const rows = all
+      ? db.prepare('SELECT * FROM event_logs WHERE category = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(category, limit)
+      : db.prepare('SELECT * FROM event_logs WHERE category = ? AND user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?').all(category, uid, limit);
+    return send(res, 200, {
+      scope: all ? 'all' : 'self', category,
+      items: rows.map((r) => ({ id: r.id, username: r.username, event: r.event,
+        detail: r.detail, ip: r.ip, createdAt: r.created_at }))
+    });
+  }
 
   // ---------- 维护模块：用户列表 / 管理员权限 / 重置密码（仅管理员） ----------
   if (method === 'GET' && p === '/api/admin/users') {
@@ -1289,6 +1317,46 @@ async function handle(req, res) {
 
   return send(res, 404, { error: 'not found' });
 }
+
+// 写接口路径 -> 中文动作名。纯函数 + 显式规则表，便于单测与核对，不依赖运行时推断。
+const ACTION_RULES = [
+  [/^\/api\/plans$/, '新建计划'],
+  [/^\/api\/plans\/[^/]+\/void$/, '作废计划'],
+  [/^\/api\/plans\/[^/]+\/delete$/, '删除计划'],
+  [/^\/api\/(plans|tasks)\/[^/]+\/move$/, '调整排序'],
+  [/^\/api\/tasks$/, '新建任务'],
+  [/^\/api\/tasks\/[^/]+\/start$/, '开始任务'],
+  [/^\/api\/tasks\/[^/]+\/pause$/, '暂停任务'],
+  [/^\/api\/tasks\/[^/]+\/resume$/, '继续任务'],
+  [/^\/api\/tasks\/[^/]+\/delay$/, '延期任务'],
+  [/^\/api\/tasks\/[^/]+\/complete$/, '完成任务'],
+  [/^\/api\/tasks\/[^/]+\/void$/, '作废任务'],
+  [/^\/api\/tasks\/[^/]+\/delete$/, '删除任务'],
+  [/^\/api\/tasks\/[^/]+\/reason$/, '填写未执行原因'],
+  [/^\/api\/backlog$/, '新增预备计划'],
+  [/^\/api\/backlog\/[^/]+\/analyze$/, '分析预备计划'],
+  [/^\/api\/backlog\/[^/]+\/promote$/, '预备计划转计划'],
+  [/^\/api\/backlog\/[^/]+\/to-task$/, '预备计划转任务'],
+  [/^\/api\/backlog\/[^/]+\/drop$/, '放弃预备计划'],
+  [/^\/api\/backlog\/[^/]+\/delete$/, '删除预备计划'],
+  [/^\/api\/requests$/, '提交功能改进建议'],
+  [/^\/api\/requests\/[^/]+\/update$/, '修改功能改进建议'],
+  [/^\/api\/requests\/[^/]+\/delete$/, '删除功能改进建议'],
+  [/^\/api\/requests\/[^/]+\/resolve$/, '标记建议已解决'],
+  [/^\/api\/account\/nickname$/, '修改昵称'],
+  [/^\/api\/backup$/, '创建备份'],
+  [/^\/api\/export$/, '导出加密备份'],
+  [/^\/api\/import$/, '导入备份'],
+  [/^\/api\/suggestions\/refresh$/, '刷新规划建议'],
+  [/^\/api\/suggestions\/[^/]+\/accept$/, '采纳规划建议']
+];
+function describeAction(p) {
+  for (const [re, name] of ACTION_RULES) if (re.test(p)) return name;
+  return '其他操作';
+}
+// 这些路径已有手工审计埋点或属于只读/查询，避免重复记录。
+const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/status|admin\/users\/|restore$)/;
+
   // Web 标准 Request -> 原 handle(req, res) 的适配器；统一异常兜底与安全头。
   async function handleRequest(request) {
     const res = new ResAdapter();
@@ -1298,6 +1366,24 @@ async function handle(req, res) {
     catch { return new Response(JSON.stringify({ error: '请求无效' }), { status: 400, headers: { 'Content-Type': 'application/json' } }); }
     const ip = normalizeIp(request.headers.get('x-pt-ip') || '');
     const host = request.headers.get('x-pt-host') || url.host;
+    // 先用 Content-Length 拒绝超大请求体，再读 text 并复核长度，避免把整个 body 读进内存后才返回 413。
+    let rawBody = '';
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      const declared = Number(request.headers.get('content-length') || 0);
+      if (declared > MAX_BODY_BYTES) {
+        audit('OVERSIZE_BODY', ip);
+        applySecurityHeaders(res, true);
+        send(res, 413, { error: '请求内容过大' });
+        return res.toResponse();
+      }
+      rawBody = await request.text();
+      if (rawBody.length > MAX_BODY_BYTES) {
+        audit('OVERSIZE_BODY', ip);
+        applySecurityHeaders(res, true);
+        send(res, 413, { error: '请求内容过大' });
+        return res.toResponse();
+      }
+    }
     const req = {
       url: url.pathname + url.search,
       method: request.method,
@@ -1307,7 +1393,7 @@ async function handle(req, res) {
         cookie: request.headers.get('cookie') || ''
       },
       socket: { remoteAddress: ip },
-      _text: request.method === 'GET' || request.method === 'HEAD' ? '' : await request.text()
+      _text: rawBody
     };
     try { await handle(req, res); }
     catch (err) {
@@ -1320,6 +1406,12 @@ async function handle(req, res) {
       }
     }
     if (lastUid) maybeAutoBackup(lastUid);
+    // 统一记录成功的写操作；认证 / 权限 / 安全事件已由 audit 单独埋点，不重复记录。
+    if (['POST', 'PUT', 'DELETE'].includes(request.method)
+        && res.statusCode >= 200 && res.statusCode < 300
+        && url.pathname.startsWith('/api/') && !SKIP_AUTO_LOG.test(url.pathname)) {
+      audit(describeAction(url.pathname), ip, `path=${url.pathname}`);
+    }
     // 把本次请求的所有写语句镜像到 D1；未绑定 D1 时清空记录避免内存累积。
     if (d1On) await flushD1(db.takeWrites()); else db.clearWrites();
     if (res.headersSent && !res.headers.has('X-Content-Type-Options')) applySecurityHeaders(res, true);

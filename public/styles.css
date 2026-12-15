@@ -150,10 +150,11 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 .overview { border-left: 3px solid var(--accent); }
 .overview-head, .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; }
 .panel-head { padding-bottom: var(--sp-3); border-bottom: 1px solid var(--line); margin-bottom: var(--sp-3); }
-.panel-heading { display: flex; align-items: flex-start; gap: 12px; }
-.mod-no { font-family: var(--font-mono); font-size: var(--t-2); font-weight: 700; color: var(--accent); letter-spacing: .08em; padding-top: 5px; border-right: 1px solid var(--line); padding-right: 12px; }
-.panel-sub, .overview-sub { font-size: var(--t-2); color: var(--muted); margin-top: 3px; }
+.panel-heading { display: flex; align-items: center; gap: 12px; }
 .head-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.btn-ghost.small.active { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); font-weight: 700; }
+.log-all { display: inline-flex; align-items: center; gap: 5px; font-size: var(--t-2); color: var(--muted); white-space: nowrap; cursor: pointer; }
+.log-all input { width: auto; min-height: auto; }
 .overview-date { font-family: var(--font-mono); font-size: var(--t-2); color: var(--muted); }
 .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: var(--sp-4); }
 .stat { display: flex; align-items: center; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }

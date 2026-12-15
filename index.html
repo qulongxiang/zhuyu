@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
-<!-- 【模块：页面骨架】登录/注册双视图 + 应用主界面。模块按「概览→提醒→计划→任务→执行台→预备池→建议→维护→改进→安全」排列，编号建立层级。 -->
+<!-- 【模块：页面骨架】登录/注册双视图 + 应用主界面。模块按「概览→提醒→计划→任务→执行台→预备池→建议→用户管理→改进→安全」排列。 -->
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#f7f5f1" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=12" />
+  <link rel="stylesheet" href="/styles.css?v=13" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -18,7 +18,7 @@
     <div class="auth-card">
       <div class="auth-brand">
         <span class="auth-mark">序</span>
-        <div><h1>明序</h1><p>反拖延计划台 · 一个账号，只看得到属于你的计划</p></div>
+        <div><h1>明序</h1><p>反拖延计划台</p></div>
       </div>
       <div class="auth-tabs" role="tablist">
         <button id="tabLogin" class="active" role="tab">登录</button>
@@ -49,7 +49,7 @@
           <button type="button" id="backToLogin" class="ghost">返回登录</button>
         </div>
       </form>
-      <p class="auth-hint">首次使用点「注册账号」创建账号，注册成功后自动登录。各账号数据互相隔离。</p>
+      <p class="auth-hint">首次使用点「注册账号」创建账号，注册成功后自动登录。</p>
     </div>
   </div>
 
@@ -91,10 +91,10 @@
   </header>
 
   <main id="appMain" hidden>
-    <!-- 01 今日概览 -->
+    <!-- 今日概览 -->
     <section class="overview">
       <div class="overview-head">
-        <div><span class="mod-no">01</span><h2>今日概览</h2><p class="overview-sub" id="overviewGreeting">把今天的注意力，放在最重要的事上</p></div>
+        <div><h2>今日概览</h2><span id="overviewGreeting" hidden></span></div>
         <span id="overviewDate" class="overview-date"></span>
       </div>
       <div class="stat-grid">
@@ -105,19 +105,19 @@
       </div>
     </section>
 
-    <!-- 02 提醒预览 -->
+    <!-- 提醒预览 -->
     <section class="panel" id="reminderSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">02</span><div><h2>提醒预览</h2><p class="panel-sub">五级递进，帮跨过启动那一步</p></div></div>
+        <div class="panel-heading"><div><h2>提醒预览</h2></div></div>
         <button id="refreshReminders" class="btn-ghost small">刷新</button>
       </div>
       <div id="reminderList" class="reminder-list"></div>
     </section>
 
-    <!-- 03 计划 -->
+    <!-- 计划 -->
     <section class="panel" id="planSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">03</span><div><h2>计划</h2><p class="panel-sub">日 / 周 / 月，分层安排</p></div></div>
+        <div class="panel-heading"><div><h2>计划</h2></div></div>
         <div class="head-tools">
           <select id="planSort" class="mini-select"><option value="custom">自定义顺序</option><option value="priority">按优先级</option></select>
           <button id="addPlanBtn" class="btn-add" aria-expanded="false">+ 新建计划</button>
@@ -135,10 +135,10 @@
       <div id="planList" class="list"></div>
     </section>
 
-    <!-- 04 任务 -->
+    <!-- 任务 -->
     <section class="panel" id="taskSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">04</span><div><h2>任务</h2><p class="panel-sub">拆成可执行的小步骤，也可不属于任何计划</p></div></div>
+        <div class="panel-heading"><div><h2>任务</h2></div></div>
         <div class="head-tools">
           <select id="taskSort" class="mini-select"><option value="custom">自定义顺序</option><option value="priority">按优先级</option></select>
           <button id="addTaskBtn" class="btn-add" aria-expanded="false">+ 新建任务</button>
@@ -162,10 +162,10 @@
       <div id="taskList" class="list"></div>
     </section>
 
-    <!-- 05 执行台 -->
+    <!-- 执行台 -->
     <section class="panel" id="execSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">05</span><div><h2>执行台</h2><p class="panel-sub">专注计时，随时可暂停</p></div></div>
+        <div class="panel-heading"><div><h2>执行台</h2></div></div>
         <span id="execBadge" class="status-chip">待选择</span>
       </div>
       <div class="exec-grid">
@@ -189,10 +189,10 @@
       </div>
     </section>
 
-    <!-- 06 预备计划池 -->
+    <!-- 预备计划池 -->
     <section class="panel" id="backlogSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">06</span><div><h2>预备计划池</h2><p class="panel-sub">先收集，再判断，后执行 <span id="aiEngine" class="status-chip">检测中…</span></p></div></div>
+        <div class="panel-heading"><div><h2>预备计划池</h2></div><span id="aiEngine" class="status-chip">检测中…</span></div>
       </div>
       <p id="aiNotice" class="muted left note">正在检测分析引擎…</p>
       <form id="backlogForm" class="backlog-form">
@@ -206,28 +206,28 @@
       <div id="backlogList" class="cards"></div>
     </section>
 
-    <!-- 07 规划建议 -->
+    <!-- 规划建议 -->
     <section class="panel" id="suggestionSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">07</span><div><h2>规划建议</h2><p class="panel-sub">每条建议都带原因</p></div></div>
+        <div class="panel-heading"><div><h2>规划建议</h2></div></div>
         <button id="refreshSuggestions" class="btn-ghost small">重新计算</button>
       </div>
       <div id="suggestionList" class="cards"></div>
     </section>
 
-    <!-- 08 维护模块（仅管理员） -->
+    <!-- 维护模块（仅管理员） -->
     <section class="panel" id="adminSection" hidden>
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">08</span><div><h2>维护 · 用户管理</h2><p class="panel-sub">管理员可授权与重置密码</p></div></div>
+        <div class="panel-heading"><div><h2>用户管理</h2></div></div>
         <button id="refreshUsers" class="btn-ghost small">刷新</button>
       </div>
       <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>最近登录</th><th>权限</th><th>操作</th></tr></thead><tbody id="userTable"></tbody></table></div>
     </section>
 
-    <!-- 09 功能改进 -->
+    <!-- 功能改进 -->
     <section class="panel" id="requestSection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">09</span><div><h2>功能改进</h2><p class="panel-sub">所有人可见，仅提交人可更改，仅 zhuzhuxia 可标记已解决</p></div></div>
+        <div class="panel-heading"><div><h2>功能改进</h2></div></div>
       </div>
       <form id="requestForm" class="request-form">
         <input id="reqDescription" placeholder="问题描述 / 功能建议（4–600 字）" required />
@@ -237,10 +237,10 @@
       <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody></table></div>
     </section>
 
-    <!-- 10 数据安全 -->
+    <!-- 数据安全 -->
     <section class="panel" id="securitySection">
       <div class="panel-head">
-        <div class="panel-heading"><span class="mod-no">10</span><div><h2>数据安全</h2><p class="panel-sub">加密存储，可导出备份 <span id="securityStatus" class="status-chip">检查中…</span></p></div></div>
+        <div class="panel-heading"><div><h2>数据安全</h2></div><span id="securityStatus" class="status-chip">检查中…</span></div>
       </div>
       <div class="security-grid">
         <div class="sec-box"><h3>导出加密备份</h3><p class="muted left">只导出当前账号的数据为一个加密文件。</p><input id="exportPwd" type="password" placeholder="备份密码（至少 6 位）" /><div class="actions"><button id="exportBtn">导出备份</button></div></div>
@@ -248,8 +248,22 @@
         <div class="sec-box"><h3>自动备份 <button id="backupNow" class="btn-ghost small">立即备份</button></h3><p class="muted left">每次改动后自动生成快照，保留最近 10 份。</p><div id="backupList" class="list"></div></div>
       </div>
     </section>
+
+    <!-- 日志：登录日志与操作日志 -->
+    <section class="panel" id="logSection">
+      <div class="panel-head">
+        <div class="panel-heading"><div><h2>日志</h2></div></div>
+        <div class="head-tools">
+          <button id="logTabLogin" class="btn-ghost small active">登录日志</button>
+          <button id="logTabOperation" class="btn-ghost small">操作日志</button>
+          <button id="logRefresh" class="btn-ghost small">刷新</button>
+          <label id="logAllWrap" class="log-all" hidden><input type="checkbox" id="logAll" /> 全部账号</label>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>账号</th><th>事件</th><th>详情</th><th>IP</th></tr></thead><tbody id="logTable"></tbody></table></div>
+    </section>
   </main>
 
-  <script src="/app.js?v=12"></script>
+  <script src="/app.js?v=13"></script>
 </body>
 </html>
