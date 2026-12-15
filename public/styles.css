@@ -138,7 +138,8 @@ button:disabled { opacity: .55; cursor: progress; transform: none; box-shadow: n
 .auth-tabs { display: flex; gap: 6px; border-bottom: 1px solid var(--line); margin-bottom: var(--sp-4); }
 .auth-tabs button { flex: 1; min-height: 44px; border: none; background: transparent; color: var(--muted); font-weight: 600; border-bottom: 2px solid transparent; }
 .auth-tabs button.active { color: var(--accent); border-bottom-color: var(--accent); }
-.auth-form { display: grid; gap: var(--sp-3); }
+/* minmax(0,1fr) 让隐式列收缩到容器宽度，避免验证码行/长 placeholder 在 375px 撑出横向滚动 */
+.auth-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-3); }
 .auth-actions { display: flex; gap: 8px; }
 .auth-actions button { flex: 1; }
 .auth-foot { text-align: right; }
