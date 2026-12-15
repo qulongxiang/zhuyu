@@ -61,17 +61,15 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 
 ## 自动发布到 Cloudflare
 
-仓库已接入 Cloudflare Workers 的 Git 集成，推送到 `main` 后自动构建发布。构建命令 `npm run build`，部署用 `wrangler deploy`；`wrangler.json` 已声明 `PLAN_DO` 绑定与 `new_sqlite_classes` 迁移，首次部署自动创建 Durable Object 命名空间。若启用 D1，还需按下方步骤填 `database_id`。
+仓库已接入 Cloudflare Workers 的 Git 集成，推送到 `main` 后自动构建发布。构建命令 `npm run build`，部署用 `wrangler deploy`；`wrangler.json` 已声明 `PLAN_DO` 绑定、`new_sqlite_classes` 迁移与 D1 `DB` 绑定（见下方），首次部署自动创建 Durable Object 命名空间。
 
-### 启用 D1 数据库 zzy
+### D1 数据库 zzy（已启用）
 
 代码已完整支持 D1：绑定名为 `DB` 时，所有写操作会镜像到 D1 数据库 `zzy`，首次绑定时双向合并已有数据，DO 重启 / 迁移后可从 D1 恢复。`GET /api/d1/status` 返回当前是否启用。
 
-Cloudflare 要求部署配置里带真实 `database_id`（不能只写数据库名），启用步骤：
+`wrangler.json` 已配置 `d1_databases`：`binding: DB`、`database_name: zzy`、`database_id` 已填本账户下 `zzy` 的真实 UUID。Cloudflare 要求部署配置必须带真实 `database_id`（不能只写数据库名）；以后若更换账户或数据库，需同步更新这个 ID，否则部署会失败。推送 `main` 后 Workers Builds 自动部署，首个请求做一次双向合并，把已有 DO 数据写入 D1；空库也会由 `SCHEMA_SQL` 自动建表。
 
-1. 创建数据库：`npx wrangler d1 create zzy`（需 `CLOUDFLARE_API_TOKEN`），或在 Dashboard → Storage & Databases → D1 手动创建，名称填 `zzy`。
-2. 复制创建结果里的 `database_id`（UUID），按 `wrangler.d1.example.json` 把 `d1_databases` 段加进 `wrangler.json`。
-3. 推送 `main`，Workers Builds 自动部署；首个请求做一次双向合并，把已有 DO 数据写入 D1。
+如需在别的环境重建这套配置，参考 `wrangler.d1.example.json`。
 
 未绑定时 `GET /api/d1/status` 返回 `enabled: false`，数据仍存 DO SQLite，功能不受影响。
 

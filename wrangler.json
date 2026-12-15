@@ -12,6 +12,9 @@
 		"bindings": [{ "name": "PLAN_DO", "class_name": "PlanStore" }]
 	},
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["PlanStore"] }],
+	"d1_databases": [
+		{ "binding": "DB", "database_name": "zzy", "database_id": "615cfbd6-fa17-4d4d-a520-7a60c35c2341" }
+	],
 	"assets": {
 		"directory": "./dist/client",
 		"not_found_handling": "single-page-application"
