@@ -1,9 +1,11 @@
-// 云端业务层：由本地反拖延计划台（Node + node:sqlite）完整迁移而来。
-// 运行在 Cloudflare Durable Object 的 SQLite 存储上，对外 API 与响应结构保持一致。
+// 【模块：业务层】由本地反拖延计划台（Node + node:sqlite）完整迁移，API 与响应结构保持一致。
+// 职责：账号/验证码/会话、日周月计划与任务、执行计时与温柔汇总、五级提醒、
+//       预备池分析与转正、规则建议、加密导出导入、按账号快照、大模型通道、安全校验。
+// 存储：同步 SQL 跑在 Durable Object SQLite 上，写语句每次请求结束后镜像到 D1（zzy）。
 import { DurableObject } from 'cloudflare:workers';
 import {
   SqlDb, ResAdapter, createVault, createHostGate, createLimiter, createAudit,
-  applySecurityHeaders, normalizeIp, isLoopback, publicError, SCHEMA_SQL,
+  applySecurityHeaders, normalizeIp, isLoopback, publicError, SCHEMA_SQL, DB_TABLES, upsertSql,
   randomUUID, randomBytes, randomInt, scryptSync, timingSafeEqual, Buffer
 } from './compat.js';
 
@@ -17,6 +19,63 @@ const vault = createVault(db);
 const hostGate = createHostGate(env);
 const audit = createAudit();
 let lastUid = null;
+
+// ---------- D1 持久化（数据库名 zzy，binding: DB） ----------
+// D1 是权威存储：DO 的同步 SQLite 负责执行业务 SQL，每次请求结束时把写语句
+// 重放到 D1。首次绑定时做一次双向合并，把已有 DO 数据迁进 D1，并从 D1 恢复。
+let d1Ready = null;
+const d1 = () => env.DB || null;
+async function ensureD1() {
+  const conn = d1();
+  if (!conn) return false;
+  if (d1Ready) return d1Ready;
+  d1Ready = (async () => {
+    for (const raw of SCHEMA_SQL.split(';')) {
+      const s = raw.trim();
+      if (!s) continue;
+      try { await conn.prepare(s).run(); } catch (e) { console.error('[D1 建表]', String(e)); }
+    }
+    if (!db.prepare("SELECT v FROM kv WHERE k = 'd1-synced'").get()) {
+      for (const t of DB_TABLES) {
+        try {
+          const r = await conn.prepare(`SELECT * FROM ${t}`).all();
+          for (const row of r.results || []) {
+            const u = upsertSql(t, row);
+            db.prepare(u.query).run(...u.args);
+          }
+        } catch (e) { console.error('[D1→DO]', t, String(e)); }
+      }
+      db.clearWrites();
+      for (const t of DB_TABLES) {
+        for (const row of db.prepare(`SELECT * FROM ${t}`).all()) {
+          const u = upsertSql(t, row);
+          try { await conn.prepare(u.query).bind(...u.args).run(); }
+          catch (e) { console.error('[DO→D1]', t, String(e)); }
+        }
+      }
+      db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('d1-synced', '1')").run();
+      db.clearWrites();
+    }
+    return true;
+  })().catch((e) => { console.error('[D1 初始化失败]', String(e)); return false; });
+  return d1Ready;
+}
+async function flushD1(writes) {
+  const conn = d1();
+  if (!conn || !writes.length) return;
+  // D1 建表已是最新结构，ALTER 只用于旧 DO 库升级，无需重放。
+  const stmts = writes
+    .filter((w) => !/^alter\s+table/i.test(w.query.trim()))
+    .map((w) => conn.prepare(w.query).bind(...w.args));
+  if (!stmts.length) return;
+  try { await conn.batch(stmts); }
+  catch (e) {
+    console.error('[D1 批量写入失败，逐条重试]', String(e));
+    for (const s of stmts) {
+      try { await s.run(); } catch (e2) { console.error('[D1 单条写入失败]', String(e2)); }
+    }
+  }
+}
 
 const limiters = {
   global: createLimiter({ windowMs: 60000, max: 600, label: 'global' }),
@@ -615,6 +674,11 @@ async function handle(req, res) {
 
   // 公开接口
   if (method === 'GET' && p === '/api/auth/state') return send(res, 200, authState(req));
+  // D1 启用状态（只读、不含业务数据）：未绑定时自动回落 DO SQLite。
+  if (method === 'GET' && p === '/api/d1/status') {
+    return send(res, 200, { enabled: !!d1(), database: 'zzy',
+      note: d1() ? '数据持久化在 D1 数据库 zzy' : '未绑定 D1，当前使用 Durable Object SQLite' });
+  }
   if (method === 'GET' && p === '/api/captcha') {
     const c = limiters.captcha.check(ip);
     if (!c.ok) { audit('RATE_LIMIT', ip, 'captcha'); return send(res, 429, { error: '验证码获取太频繁，请稍后再试' }); }
@@ -978,6 +1042,7 @@ async function handle(req, res) {
   // Web 标准 Request -> 原 handle(req, res) 的适配器；统一异常兜底与安全头。
   async function handleRequest(request) {
     const res = new ResAdapter();
+    const d1On = await ensureD1();
     let url;
     try { url = new URL(request.url); }
     catch { return new Response(JSON.stringify({ error: '请求无效' }), { status: 400, headers: { 'Content-Type': 'application/json' } }); }
@@ -1005,6 +1070,8 @@ async function handle(req, res) {
       }
     }
     if (lastUid) maybeAutoBackup(lastUid);
+    // 把本次请求的所有写语句镜像到 D1；未绑定 D1 时清空记录避免内存累积。
+    if (d1On) await flushD1(db.takeWrites()); else db.clearWrites();
     if (res.headersSent && !res.headers.has('X-Content-Type-Options')) applySecurityHeaders(res, true);
     else if (res.headersSent) applySecurityHeaders(res, true);
     return res.toResponse();

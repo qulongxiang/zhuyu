@@ -1,5 +1,7 @@
-// Cloudflare Workers 运行时适配层：把原本地 Node 版（node:sqlite / fs / http）的
-// 能力替换成 Durable Object SQLite + Web 标准 Request/Response，业务代码保持同步风格。
+// 【模块：运行时兼容层】把原本地 Node 版（node:sqlite / fs / http）替换为
+// Durable Object SQLite + Web 标准 Request/Response，让业务代码保持同步风格。
+// 内含：SqlDb（SQL 兼容 + 写语句记录）、ResAdapter、字段级 AES-GCM 加密 Vault、
+//       安全头 / Host / Origin / 限流 / 审计、建表语句、D1 同步用的表清单与 upsert 工具。
 import {
 	randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual,
 	createCipheriv, createDecipheriv
@@ -9,16 +11,26 @@ import { Buffer } from 'node:buffer';
 export { randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual, createCipheriv, createDecipheriv, Buffer };
 
 // ---------- 数据库兼容层 ----------
-// 让原 node:sqlite 代码（db.prepare().get/all/run、db.exec）原样运行在 DO SQLite 上。
+// 让原 node:sqlite 代码（db.prepare().get/all/run、db.exec）原样运行在同步 SQLite 上。
+// pendingWrites 记录所有写语句，请求结束时由 D1 镜像层重放到 D1 数据库（权威持久层）。
 export class SqlDb {
-	constructor(sql) { this.sql = sql; }
+	constructor(sql) { this.sql = sql; this.pendingWrites = []; }
+	record(query, args = []) { this.pendingWrites.push({ query, args }); }
+	takeWrites() { const w = this.pendingWrites; this.pendingWrites = []; return w; }
+	clearWrites() { this.pendingWrites = []; }
 	prepare(query) {
 		const sql = this.sql;
+		const self = this;
 		const clean = (args) => args.map((a) => (a === undefined ? null : a));
 		return {
 			get: (...args) => sql.exec(query, ...clean(args)).toArray()[0],
 			all: (...args) => sql.exec(query, ...clean(args)).toArray(),
-			run: (...args) => { sql.exec(query, ...clean(args)).toArray(); return { changes: 1 }; }
+			run: (...args) => {
+				const a = clean(args);
+				sql.exec(query, ...a).toArray();
+				self.record(query, a);
+				return { changes: 1 };
+			}
 		};
 	}
 	exec(query) {
@@ -28,8 +40,24 @@ export class SqlDb {
 			if (!s) continue;
 			if (/^(begin|commit|rollback|pragma\s+foreign_keys|pragma\s+wal_checkpoint|vacuum)/i.test(s)) continue;
 			this.sql.exec(s).toArray();
+			this.record(s, []);
 		}
 	}
+}
+
+// D1 镜像时需要同步的全部表（顺序按外键依赖：先 accounts/users，再业务表）。
+export const DB_TABLES = [
+	'kv', 'accounts', 'users', 'sessions', 'backlog_items', 'ai_analyses',
+	'plans', 'tasks', 'reminders', 'logs', 'suggestions', 'snapshots', 'captchas'
+];
+
+// 把一行数据转成 INSERT OR REPLACE 语句，用于 D1 <-> DO 双向首同步。
+export function upsertSql(table, row) {
+	const cols = Object.keys(row);
+	return {
+		query: `INSERT OR REPLACE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+		args: cols.map((c) => (row[c] === undefined ? null : row[c]))
+	};
 }
 
 // ---------- 响应适配器 ----------

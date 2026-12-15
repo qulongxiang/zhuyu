@@ -1,0 +1,11 @@
+{
+  "_说明": "启用 D1 数据库 zzy：把下面的 d1_databases 段复制进 wrangler.json（与 durable_objects 同级），并把 database_id 换成 zzy 的真实 UUID。可从 Cloudflare Dashboard → Storage & Databases → D1 → zzy 查看，或用 wrangler d1 info zzy 获取。未配置时代码自动回落到 Durable Object SQLite，功能不受影响。",
+  "_获取方式": "npx wrangler d1 create zzy（需 CLOUDFLARE_API_TOKEN）或 Dashboard 手动创建；创建后把返回的 database_id 填入下方。",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zzy",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

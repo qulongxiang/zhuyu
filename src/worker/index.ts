@@ -1,3 +1,5 @@
+// 【模块：Worker 入口】Hono 把所有 /api/* 请求转发给唯一的 PlanStore Durable Object，
+// 并把可信的 Host / Origin / 客户端 IP 写入内部头，供后端做安全校验。
 import { Hono } from "hono";
 
 type PlanEnv = { PLAN_DO: DurableObjectNamespace };

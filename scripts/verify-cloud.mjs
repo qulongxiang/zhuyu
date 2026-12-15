@@ -1,5 +1,6 @@
-// 云端迁移自检：覆盖账号、隔离、完整执行链路、提醒、预备池、备份/导入导出与安全加固。
-// 用法：BASE=http://localhost:5173 node scripts/verify-cloud.mjs
+// 【模块：端到端自检】27 项：安全头 / Host / CSRF / 限流 / 多账号隔离 /
+// 完整执行链路 / 五级提醒 / 预备池分析 / 快照恢复 / 导出导入 / 改密踢会话 / 错误脱敏。
+// 用法：启动 npm run dev 后执行 node scripts/verify-cloud.mjs
 import http from 'node:http';
 
 const BASE = process.env.BASE || 'http://localhost:5173';
@@ -168,6 +169,6 @@ async function main() {
 	const failed = results.filter((r) => !r.pass);
 	console.log(`\n结果：${results.length - failed.length}/${results.length} 项通过`);
 	if (failed.length) { console.log('未通过：' + failed.map((f) => f.name).join('、')); process.exit(1); }
-	console.log('本地 dev 状态为临时数据，重启 dev 即清空；生产 DO 首次部署为空。');
+	console.log('自检产生的账号为临时数据；dev 状态存于 .wrangler/state，删除该目录即清空。');
 }
 main().catch((e) => { console.error('验证脚本异常：', e); process.exit(1); });

@@ -1,3 +1,4 @@
+/* 【模块：样式】整体视觉、栅格、卡片、表单、执行台与提醒强调色。 */
 /* 关键：作者样式的 display 会覆盖浏览器默认 [hidden]{display:none}，必须显式声明 */
 [hidden] { display: none !important; }
 

@@ -1,3 +1,4 @@
+// 【模块：构建配置】Vite + React 插件 + Cloudflare Vite 插件（本地 workerd 运行时）。
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { cloudflare } from "@cloudflare/vite-plugin";
