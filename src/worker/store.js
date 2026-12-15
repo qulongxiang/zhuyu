@@ -13,6 +13,8 @@ export function createStore(ctx, env) {
 const OWNER_ID = 'u-local';
 const SESSION_COOKIE = 'pt_session';
 const SESSION_DAYS = 7;
+// 会话空闲上限：20 分钟无任何操作即失效，必须重新输入验证码并点击登录，不允许静默自动登录。
+const SESSION_IDLE_MS = 20 * 60 * 1000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const db = new SqlDb(ctx.storage.sql);
 const vault = createVault(db);
@@ -143,6 +145,7 @@ function initSchema() {
   ensure('plans', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
   ensure('backlog_items', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
   ensure('tasks', 'priority', "TEXT NOT NULL DEFAULT 'normal'");
+  ensure('sessions', 'last_seen_at', 'TEXT');
   ensure('tasks', 'source_backlog_id', 'TEXT');
   ensure('accounts', 'user_id', 'TEXT');
   ensure('suggestions', 'user_id', 'TEXT');
@@ -263,15 +266,22 @@ function createSession(userId) {
   const token = randomBytes(32).toString('base64url'); // 256 bit 熵，不可预测
   const expires = new Date(Date.now() + SESSION_DAYS * 86400000).toISOString();
   db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at < ?').run(userId, nowISO());
-  db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)').run(token, userId, nowISO(), expires);
+  db.prepare('INSERT INTO sessions (token, user_id, created_at, expires_at, last_seen_at) VALUES (?, ?, ?, ?, ?)').run(token, userId, nowISO(), expires, nowISO());
   return token;
 }
 function sessionFromReq(req) {
   const cookie = req.headers.cookie || '';
   const token = cookie.split(';').map((s) => s.trim()).find((s) => s.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
   if (!token || token.length > 128) return null;
-  const row = db.prepare('SELECT user_id, expires_at FROM sessions WHERE token = ?').get(token);
+  const row = db.prepare('SELECT user_id, expires_at, last_seen_at FROM sessions WHERE token = ?').get(token);
   if (!row || Date.parse(row.expires_at) < Date.now()) return null;
+  // 空闲 20 分钟即删除服务端会话：再次访问只能是登录页，且必须手输验证码 + 点击登录。
+  const seen = Date.parse(row.last_seen_at || '');
+  if (!Number.isFinite(seen) || Date.now() - seen > SESSION_IDLE_MS) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token = ?').run(nowISO(), token);
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(row.user_id);
   return user ? { token, userId: row.user_id, user } : null;
 }
@@ -867,6 +877,8 @@ async function handle(req, res) {
 
   // 以下接口需要登录
   const session = sessionFromReq(req);
+  // 会话解析成功后立刻补齐审计上下文，保证所有写操作（含账号设置）归属到真实用户。
+  if (session) setAuditContext({ userId: session.userId, username: usernameOf(session.userId) });
   if (p.startsWith('/api/') && !PUBLIC_API.has(p)) {
     if (!session) return send(res, 401, { error: '请先登录', needLogin: true });
   }

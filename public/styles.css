@@ -105,6 +105,16 @@ button.primary:hover:not(:disabled) { background: var(--accent-hover); border-co
 button.ghost, button.btn-ghost, .data-table button, .actions button:not(.primary), .controls button:not(.primary) { background: transparent; }
 button.ghost:hover, button.btn-ghost:hover, .data-table button:hover, .actions button:hover, .controls button:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 button:disabled { opacity: .55; cursor: progress; transform: none; box-shadow: none; }
+/* 点击即时反馈：按钮被点后立刻进入处理态（描边 + 小转环），请求返回即恢复，不出现"点了没反应"的空窗 */
+button.is-busy { pointer-events: none; opacity: .82; border-color: var(--accent) !important; color: var(--accent) !important; }
+button[type=submit].is-busy { pointer-events: auto; }
+button.is-busy::after {
+  content: ''; display: inline-block; width: 11px; height: 11px; margin-left: 7px; vertical-align: -1px;
+  border: 2px solid var(--accent-soft); border-top-color: var(--accent); border-radius: 50%;
+  animation: btn-spin .7s linear infinite;
+}
+@keyframes btn-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { button.is-busy::after { animation: none; border-top-color: var(--accent); } }
 .btn-ghost.small, .btn-add { min-height: 38px; padding: 6px 13px; }
 .btn-add { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .btn-add:hover { background: var(--accent); color: #fff; }
@@ -291,6 +301,11 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 .data-table .no { font-family: var(--font-mono); color: var(--accent); font-weight: 700; }
 .data-table .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
 .data-table button { min-height: 34px; padding: 4px 10px; font-size: var(--t-1); margin: 2px 4px 2px 0; }
+/* 功能改进：固定列宽，期望结果恰为问题描述的一半，操作列完整容纳三个按钮 */
+.request-table { table-layout: fixed; min-width: 920px; }
+.request-table .cell-long { min-width: 0; max-width: none; }
+.request-table td:last-child { white-space: nowrap; }
+.request-table button { margin: 2px 3px 2px 0; padding: 4px 9px; }
 .cell-long { min-width: 220px; max-width: 420px; }
 .long-text { display: block; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; line-height: 1.7; }
 .long-toggle { border: none; background: transparent; color: var(--accent); font-size: var(--t-1); font-weight: 600; padding: 6px 0; min-height: 32px; }

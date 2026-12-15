@@ -55,7 +55,8 @@ export const DB_TABLES = [
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
 export const D1_ENSURE_COLUMNS = [
 	['plans', 'sort_order', 'INTEGER NOT NULL DEFAULT 0'],
-	['tasks', 'user_id', 'TEXT']
+	['tasks', 'user_id', 'TEXT'],
+	['sessions', 'last_seen_at', 'TEXT']
 ];
 
 // 把一行数据转成 INSERT OR REPLACE 语句，用于 D1 <-> DO 双向首同步。
@@ -273,7 +274,8 @@ CREATE TABLE IF NOT EXISTS users (
 );
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
-  created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL,
+  last_seen_at TEXT
 );
 -- 账号扩展属性：昵称、角色（管理员权限）、最近登录时间。与 accounts 解耦，避免改动凭证表结构。
 CREATE TABLE IF NOT EXISTS user_profiles (

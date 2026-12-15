@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=14" />
+  <link rel="stylesheet" href="/styles.css?v=15" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -42,11 +42,11 @@
           <button id="tabRegister" role="tab">注册账号</button>
         </div>
 
-        <form id="loginForm" class="auth-form" autocomplete="on">
-          <label class="field"><span>账号</span><input id="authUser" autocomplete="username" placeholder="2–40 位中文 / 字母 / 数字 / 下划线" /></label>
-          <label class="field"><span>密码</span><input id="authPass" type="password" autocomplete="current-password" placeholder="8–128 位" /></label>
+        <form id="loginForm" class="auth-form" autocomplete="off">
+          <label class="field"><span>账号</span><input id="authUser" autocomplete="off" placeholder="2–40 位中文 / 字母 / 数字 / 下划线" /></label>
+          <label class="field"><span>密码</span><input id="authPass" type="password" autocomplete="new-password" placeholder="8–128 位" /></label>
           <label class="field"><span>验证码 <em>看不清点图片</em></span>
-            <span class="captcha-row"><img id="captchaImg" alt="点击更换验证码" title="点击更换" /><input id="authCaptcha" placeholder="输入图中字符" /></span>
+            <span class="captcha-row"><img id="captchaImg" alt="点击更换验证码" title="点击更换" /><input id="authCaptcha" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入图中字符" /></span>
           </label>
           <p id="authErr" class="err"></p>
           <div class="auth-actions"><button type="submit" id="authSubmit" class="primary">登录</button></div>
@@ -59,7 +59,7 @@
           <label class="field"><span>密码</span><input id="regPass" type="password" placeholder="8–128 位，须含字母和数字" /></label>
           <label class="field"><span>确认密码</span><input id="regConfirm" type="password" placeholder="再输入一次密码" /></label>
           <label class="field"><span>验证码 <em>看不清点图片</em></span>
-            <span class="captcha-row"><img id="regCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="regCaptcha" placeholder="输入图中字符" /></span>
+            <span class="captcha-row"><img id="regCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="regCaptcha" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入图中字符" /></span>
           </label>
           <p id="regErr" class="err"></p>
           <div class="auth-actions">
@@ -72,7 +72,7 @@
           <div class="prompt-head"><span class="prompt-ico">?</span><div><h2>是否重置密码？</h2><p class="muted">填写账号后提交，请求会推送给管理员；由管理员在用户管理中为你重置。</p></div></div>
           <label class="field"><span>账号</span><input id="forgotUser" placeholder="要找回的账号名" /></label>
           <label class="field"><span>验证码 <em>看不清点图片</em></span>
-            <span class="captcha-row"><img id="forgotCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="forgotCaptcha" placeholder="输入图中字符" /></span>
+            <span class="captcha-row"><img id="forgotCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="forgotCaptcha" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入图中字符" /></span>
           </label>
           <p id="forgotErr" class="err"></p>
           <div class="auth-actions">
@@ -275,13 +275,17 @@
     <section class="panel" id="requestSection">
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>功能改进</h2><span class="panel-caption">全员可见，仅提交人可修改</span></div></div>
+        <div class="head-tools"><button id="refreshRequests" class="btn-ghost small">刷新列表</button></div>
       </div>
       <form id="requestForm" class="request-form">
         <label class="field field-full"><span>问题描述 / 功能建议（4–2000 字，支持长文本）</span><textarea id="reqDescription" rows="3" placeholder="把遇到的问题或想法写清楚，长文本会自动折行显示" required></textarea></label>
         <label class="field"><span>期望结果（可选）</span><input id="reqExpected" placeholder="你希望它变成什么样" /></label>
-        <div class="form-actions"><button type="submit" id="reqSubmit" class="primary">提交建议</button></div>
+        <div class="form-actions"><button type="submit" id="reqSubmit" class="primary">提交建议</button><button type="button" id="cancelEditReq" class="ghost" hidden>取消编辑</button></div>
       </form>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody></table></div>
+      <div class="table-wrap"><table class="data-table request-table">
+        <colgroup><col style="width:56px" /><col style="width:120px" /><col style="width:34%" /><col style="width:17%" /><col style="width:96px" /><col style="width:216px" /></colgroup>
+        <thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody>
+      </table></div>
     </section>
 
     <!-- 数据安全 -->
@@ -311,6 +315,6 @@
     </section>
   </main>
 
-  <script src="/app.js?v=14"></script>
+  <script src="/app.js?v=15"></script>
 </body>
 </html>

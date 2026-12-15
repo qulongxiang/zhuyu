@@ -18,27 +18,65 @@ let currentTaskId = null;
 let summaryCache = {};
 let authMode = 'login';
 
+// 点击即时反馈：capture 阶段先给按钮处理态，请求返回或 1.2 秒兜底后恢复
+let apiPending = 0;
+function clearBusy() {
+  document.querySelectorAll('button.is-busy').forEach((b) => { clearTimeout(b._busyTimer); b.classList.remove('is-busy'); });
+}
+document.addEventListener('click', (e) => {
+  if (!(e.target instanceof Element)) return;
+  const b = e.target.closest('button');
+  if (!b || b.disabled || b.classList.contains('is-busy')) return;
+  b.classList.add('is-busy');
+  clearTimeout(b._busyTimer);
+  b._busyTimer = setTimeout(() => b.classList.remove('is-busy'), 1200);
+}, true);
+// 写操作成功后自动刷新日志，合并 120ms 内的多次触发，避免日志列表"操作了却不更新"
+let logRefreshTimer = null;
+function scheduleLogRefresh() {
+  if (!caps.logs) return;
+  clearTimeout(logRefreshTimer);
+  logRefreshTimer = setTimeout(() => loadLogs(), 120);
+}
 // 统一请求：超时保护 + 401 自动回到登录态，避免请求挂起时界面"卡住没反应"
 async function api(path, method = 'GET', body) {
+  apiPending++;
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 15000);
   let res;
   try {
-    res = await fetch(path, {
-      method, headers: body ? { 'Content-Type': 'application/json' } : {},
-      body: body ? JSON.stringify(body) : undefined, signal: ctrl.signal
-    });
-  } catch (e) {
-    throw new Error(e.name === 'AbortError' ? '请求超时，请稍后重试' : '网络连接失败，请稍后重试');
-  } finally { clearTimeout(timer); }
-  let data;
-  try { data = await res.json(); } catch { data = { error: res.statusText }; }
-  if (!res.ok) {
-    if ((res.status === 401 || res.status === 423) && data.needLogin) showAuth('登录已失效，请重新登录');
-    throw new Error(data.error || '请求失败');
+    try {
+      res = await fetch(path, {
+        method, headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined, signal: ctrl.signal
+      });
+    } catch (e) {
+      throw new Error(e.name === 'AbortError' ? '请求超时，请稍后重试' : '网络连接失败，请稍后重试');
+    } finally { clearTimeout(timer); }
+    let data;
+    try { data = await res.json(); } catch { data = { error: res.statusText }; }
+    if (!res.ok) {
+      if ((res.status === 401 || res.status === 423) && data.needLogin) showAuth('登录已失效，请重新登录');
+      throw new Error(data.error || '请求失败');
+    }
+    if (method !== 'GET') scheduleLogRefresh();
+    return data;
+  } finally {
+    apiPending--;
+    if (apiPending === 0) clearBusy();
   }
-  return data;
 }
+// 20 分钟无任何操作：主动退出并回到登录页，与服务端会话空闲上限一致
+const IDLE_LIMIT_MS = 20 * 60 * 1000;
+let lastActiveAt = Date.now();
+['pointerdown', 'keydown', 'input', 'scroll', 'wheel'].forEach((ev) =>
+  document.addEventListener(ev, () => { lastActiveAt = Date.now(); }, { passive: true }));
+setInterval(() => {
+  if ($('appMain').hidden || Date.now() - lastActiveAt < IDLE_LIMIT_MS) return;
+  lastActiveAt = Date.now();
+  api('/api/auth/logout', 'POST', {}).catch(() => {});
+  showAuth('已 20 分钟未操作，请重新登录');
+}, 15000);
 // 写操作按钮：立即禁用并显示进行中，杜绝等待期重复点击造成重复提交
 async function withLoading(btn, label, fn) {
   const original = btn.textContent;
@@ -396,6 +434,26 @@ async function loadResetRequests() {
   } catch (e) { $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
+// 功能改进编辑：复用上方表单，问题描述与期望结果都可修改，不再用弹窗只改一项
+let editingReqId = null;
+function exitReqEdit() {
+  editingReqId = null;
+  $('reqDescription').value = ''; $('reqExpected').value = '';
+  $('reqSubmit').textContent = '提交建议';
+  $('cancelEditReq').hidden = true;
+}
+function enterReqEdit(id) {
+  const cur = state.requests.find((x) => x.id === id);
+  if (!cur) return;
+  editingReqId = id;
+  $('reqDescription').value = cur.description || '';
+  $('reqExpected').value = cur.expected || '';
+  $('reqSubmit').textContent = '保存修改';
+  $('cancelEditReq').hidden = false;
+  $('requestForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('reqDescription').focus();
+}
+
 async function loadRequests() {
   if (!caps.requests) return;
   try {
@@ -411,14 +469,7 @@ async function loadRequests() {
       b.onclick = async () => { try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); } };
     });
     $('requestTable').querySelectorAll('button[data-edit]').forEach((b) => {
-      b.onclick = async () => {
-        const cur = state.requests.find((x) => x.id === b.dataset.edit);
-        const description = prompt('问题描述（4–2000 字）', cur.description);
-        if (description === null) return;
-        const expected = prompt('期望结果（可选）', cur.expected || '') ?? '';
-        try { await api(`/api/requests/${b.dataset.edit}/update`, 'POST', { description, expected }); await loadRequests(); }
-        catch (e) { alert(e.message); }
-      };
+      b.onclick = () => enterReqEdit(b.dataset.edit);
     });
     $('requestTable').querySelectorAll('button[data-del-req]').forEach((b) => {
       b.onclick = async () => {
@@ -460,6 +511,8 @@ function switchAuth(mode) {
   $('tabLogin').classList.toggle('active', mode === 'login');
   $('tabRegister').classList.toggle('active', mode === 'register');
   $('authErr').textContent = ''; $('regErr').textContent = ''; $('forgotErr').textContent = '';
+  // 验证码一律手输：切换视图时清空旧输入并换一张新图，浏览器保存的账号密码无法自动完成登录
+  $('authCaptcha').value = ''; $('regCaptcha').value = ''; $('forgotCaptcha').value = '';
   refreshCaptcha(mode === 'login' ? 'auth' : mode === 'register' ? 'reg' : 'forgot');
 }
 async function refreshCaptcha(which) {
@@ -676,21 +729,23 @@ $('backlogForm').addEventListener('submit', async (e) => {
     await load();
   } catch (err) { alert(err.message); }
 });
-// 提交建议：按钮立即进入"提交中…"并禁用，配合后端 60 秒幂等，杜绝卡顿时多点产生两条数据
+// 提交 / 保存建议：按钮立即进入"提交中…"并禁用，配合后端 60 秒幂等，杜绝卡顿时多点产生两条数据
 $('requestForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const description = $('reqDescription').value.trim();
   const expected = $('reqExpected').value.trim();
   if (description.length < 4 || description.length > 2000) { alert('问题描述需为 4–2000 字'); return; }
   if (expected.length > 2000) { alert('期望结果不能超过 2000 字'); return; }
-  await withLoading($('reqSubmit'), '提交中…', async () => {
-    try {
-      await api('/api/requests', 'POST', { description, expected });
-      $('reqDescription').value = ''; $('reqExpected').value = '';
-      await loadRequests();
-    } catch (err) { alert(err.message); }
-  });
+  try {
+    await withLoading($('reqSubmit'), editingReqId ? '保存中…' : '提交中…', () => editingReqId
+      ? api(`/api/requests/${editingReqId}/update`, 'POST', { description, expected })
+      : api('/api/requests', 'POST', { description, expected }));
+    exitReqEdit();
+    await loadRequests();
+  } catch (err) { alert(err.message); }
 });
+$('cancelEditReq').onclick = exitReqEdit;
+$('refreshRequests').onclick = () => loadRequests();
 $('refreshReminders').onclick = loadReminders;
 $('refreshUsers').onclick = loadUsers;
 $('refreshResetReq').onclick = loadResetRequests;
@@ -798,6 +853,8 @@ async function enterApp() {
   $('adminSection').hidden = !caps.admin;
   $('logSection').hidden = !caps.logs;
   $('logAllWrap').hidden = !caps.logs;
+  // 管理员默认查看全部账号的操作记录，避免只看到自己而误以为日志没有更新
+  if (caps.logs) $('logAll').checked = true;
   renderHeaderNav();
   try { const s = await api('/api/status'); $('securityStatus').textContent = s.locked ? '已锁定' : s.hasPassword ? '已加密' : '未加密'; } catch { $('securityStatus').textContent = '状态未知'; }
   await load();
