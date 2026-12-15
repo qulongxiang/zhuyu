@@ -47,8 +47,15 @@ export class SqlDb {
 
 // D1 镜像时需要同步的全部表（顺序按外键依赖：先 accounts/users，再业务表）。
 export const DB_TABLES = [
-	'kv', 'accounts', 'users', 'sessions', 'backlog_items', 'ai_analyses',
-	'plans', 'tasks', 'reminders', 'logs', 'suggestions', 'snapshots', 'captchas'
+	'kv', 'accounts', 'users', 'sessions', 'user_profiles', 'feature_requests',
+	'backlog_items', 'ai_analyses', 'plans', 'tasks', 'task_steps',
+	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas'
+];
+
+// 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
+export const D1_ENSURE_COLUMNS = [
+	['plans', 'sort_order', 'INTEGER NOT NULL DEFAULT 0'],
+	['tasks', 'user_id', 'TEXT']
 ];
 
 // 把一行数据转成 INSERT OR REPLACE 语句，用于 D1 <-> DO 双向首同步。
@@ -250,6 +257,17 @@ CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
   created_at TEXT NOT NULL DEFAULT (datetime('now')), expires_at TEXT NOT NULL
 );
+-- 账号扩展属性：昵称、角色（管理员权限）、最近登录时间。与 accounts 解耦，避免改动凭证表结构。
+CREATE TABLE IF NOT EXISTS user_profiles (
+  user_id TEXT PRIMARY KEY, nickname TEXT, role TEXT NOT NULL DEFAULT 'user',
+  last_login_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+-- 功能改进 / bug 建议：所有人可见，提交人可编辑，超级账号可标记已解决。
+CREATE TABLE IF NOT EXISTS feature_requests (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, author TEXT NOT NULL,
+  description TEXT NOT NULL, expected TEXT, status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), resolved_at TEXT, resolved_by TEXT
+);
 CREATE TABLE IF NOT EXISTS backlog_items (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), title TEXT NOT NULL,
   urgency TEXT NOT NULL DEFAULT 'not_urgent_important'
@@ -267,10 +285,11 @@ CREATE TABLE IF NOT EXISTS plans (
   type TEXT NOT NULL CHECK (type IN ('day', 'week', 'month')), title TEXT NOT NULL,
   target_date TEXT NOT NULL, parent_id TEXT REFERENCES plans(id),
   source_backlog_id TEXT REFERENCES backlog_items(id), priority TEXT NOT NULL DEFAULT 'normal',
+  sort_order INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id),
+  id TEXT PRIMARY KEY, plan_id TEXT NOT NULL REFERENCES plans(id), user_id TEXT,
   parent_task_id TEXT REFERENCES tasks(id), source_backlog_id TEXT REFERENCES backlog_items(id),
   title TEXT NOT NULL, first_step TEXT, priority TEXT NOT NULL DEFAULT 'normal',
   estimate_minutes INTEGER NOT NULL DEFAULT 25, scheduled_at TEXT, due_at TEXT, adjusted_due_at TEXT,
@@ -278,6 +297,10 @@ CREATE TABLE IF NOT EXISTS tasks (
   run_started_at TEXT, run_active_since TEXT, paused_sec INTEGER NOT NULL DEFAULT 0,
   pause_count INTEGER NOT NULL DEFAULT 0, delay_count INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), completed_at TEXT
+);
+-- 任务多步拆解：默认只填第一步，展开后可添加更多步骤。
+CREATE TABLE IF NOT EXISTS task_steps (
+  id TEXT PRIMARY KEY, task_id TEXT NOT NULL, step_no INTEGER NOT NULL, content TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reminders (
   id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), stage TEXT NOT NULL,

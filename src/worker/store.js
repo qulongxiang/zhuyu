@@ -6,7 +6,7 @@ import { DurableObject } from 'cloudflare:workers';
 import {
   SqlDb, ResAdapter, createVault, createHostGate, createLimiter, createAudit,
   applySecurityHeaders, normalizeIp, isLoopback, publicError, SCHEMA_SQL, DB_TABLES, upsertSql,
-  randomUUID, randomBytes, randomInt, scryptSync, timingSafeEqual, Buffer
+  D1_ENSURE_COLUMNS, randomUUID, randomBytes, randomInt, scryptSync, timingSafeEqual, Buffer
 } from './compat.js';
 
 export function createStore(ctx, env) {
@@ -34,6 +34,15 @@ async function ensureD1() {
       const s = raw.trim();
       if (!s) continue;
       try { await conn.prepare(s).run(); } catch (e) { console.error('[D1 建表]', String(e)); }
+    }
+    // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，先幂等补齐再双向同步。
+    for (const [table, col, ddl] of D1_ENSURE_COLUMNS) {
+      try {
+        const info = await conn.prepare(`PRAGMA table_info(${table})`).all();
+        if (!(info.results || []).some((c) => c.name === col)) {
+          await conn.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`).run();
+        }
+      } catch (e) { console.error('[D1 列补齐]', table, col, String(e)); }
     }
     if (!db.prepare("SELECT v FROM kv WHERE k = 'd1-synced'").get()) {
       for (const t of DB_TABLES) {
@@ -131,6 +140,11 @@ function initSchema() {
   ensure('tasks', 'source_backlog_id', 'TEXT');
   ensure('accounts', 'user_id', 'TEXT');
   ensure('suggestions', 'user_id', 'TEXT');
+  ensure('plans', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+  ensure('tasks', 'user_id', 'TEXT');
+  // 旧任务的归属从关联计划补齐，之后无计划任务也直接带 user_id。
+  db.prepare(`UPDATE tasks SET user_id = COALESCE((SELECT p.user_id FROM plans p WHERE p.id = tasks.plan_id), '')
+    WHERE user_id IS NULL OR user_id = ''`).run();
   // 迁移：旧账号绑定到原 OWNER_ID 数据空间，保留历史数据
   db.prepare("UPDATE accounts SET user_id = ? WHERE user_id IS NULL OR user_id = ''").run(OWNER_ID);
   // 迁移：旧建议绑定到其任务所属计划的用户；无法判定的归到 OWNER_ID
@@ -147,7 +161,9 @@ const ENC_FIELDS = {
   backlog_items: ['title', 'notes', 'desired_outcome'],
   ai_analyses: ['payload'],
   logs: ['payload'],
-  suggestions: ['content', 'reason']
+  suggestions: ['content', 'reason'],
+  task_steps: ['content'],
+  feature_requests: ['description', 'expected']
 };
 function encRow(table, row) {
   if (!row) return row;
@@ -267,14 +283,41 @@ function accountByUsername(username) {
 function accountById(id) {
   return db.prepare('SELECT * FROM accounts WHERE id = ?').get(id);
 }
+// ---------- 账号扩展属性与权限 ----------
+const OWNER_USERNAME = 'zhuzhuxia';          // 超级账号：唯一可标记建议「已解决」，天然拥有管理员权限
+const DEFAULT_RESET_PASSWORD = 'jht890908';  // 维护模块重置后的默认密码
+const profileOf = (uid) => db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(uid) || {};
+function ensureProfile(uid, username) {
+  db.prepare('INSERT OR IGNORE INTO user_profiles (user_id, nickname, role) VALUES (?, ?, ?)')
+    .run(uid, username, username === OWNER_USERNAME ? 'admin' : 'user');
+  return profileOf(uid);
+}
+function usernameOf(uid) {
+  if (!uid) return '';
+  return db.prepare('SELECT username FROM accounts WHERE user_id = ?').get(uid)?.username
+    || db.prepare('SELECT username FROM users WHERE id = ?').get(uid)?.username || '';
+}
+const isSuper = (uid) => !!uid && usernameOf(uid).toLowerCase() === OWNER_USERNAME;
+const isAdmin = (uid) => !!uid && (isSuper(uid) || profileOf(uid).role === 'admin');
+function touchLogin(uid) {
+  ensureProfile(uid, usernameOf(uid));
+  db.prepare('UPDATE user_profiles SET last_login_at = ? WHERE user_id = ?').run(nowISO(), uid);
+}
 function authState(req) {
   const session = sessionFromReq(req);
   const anyAccount = db.prepare('SELECT count(*) AS n FROM accounts').get().n > 0;
+  const uid = session?.userId || null;
+  const uname = uid ? usernameOf(uid) : (session?.user?.username || session?.user?.name || null);
+  const profile = uid ? profileOf(uid) : {};
   return {
     registered: anyAccount,
     authenticated: !!session,
     locked: false,
-    username: session?.user?.username || session?.user?.name || null
+    username: uname,
+    nickname: profile.nickname || uname || null,
+    role: isAdmin(uid) ? 'admin' : 'user',
+    isAdmin: isAdmin(uid),
+    isSuper: isSuper(uid)
   };
 }
 
@@ -289,9 +332,20 @@ const STAGES = [
 function getTask(id) {
   return decRow('tasks', db.prepare('SELECT * FROM tasks WHERE id = ?').get(id));
 }
-// 校验任务是否属于当前用户，防止跨账号访问
+// DO SQLite 默认开启外键约束，tasks.plan_id 不能为空串。
+// 用一个隐藏的「收件箱」计划作锚点承载无计划任务；前端不把它当普通计划展示。
+const inboxId = (uid) => `inbox-${uid}`;
+function ensureInbox(uid) {
+  const id = inboxId(uid);
+  if (!db.prepare('SELECT 1 FROM plans WHERE id = ? AND user_id = ?').get(id, uid)) {
+    db.prepare("INSERT OR IGNORE INTO plans (id, user_id, type, title, target_date, status, sort_order) VALUES (?, ?, 'day', ?, ?, 'inbox', -1)")
+      .run(id, uid, vault.enc('未归类任务'), new Date().toISOString().slice(0, 10));
+  }
+  return id;
+}
+// 校验任务是否属于当前用户，防止跨账号访问；无计划任务直接以 user_id 归属。
 function taskOwnedBy(id, uid) {
-  return !!db.prepare('SELECT 1 FROM tasks t JOIN plans p ON p.id = t.plan_id WHERE t.id = ? AND p.user_id = ?').get(id, uid);
+  return !!db.prepare(`SELECT 1 FROM tasks WHERE id = ? AND ${TASK_OWNER_SQL}`).get(id, uid);
 }
 function logEvent(taskId, eventType, reason, payload) {
   const encoded = payload ? vault.enc(JSON.stringify(payload)) : null;
@@ -501,8 +555,9 @@ function refreshSuggestions(uid) {
       if (hard > 0) add(t.id, 'first_step', `给「${t.title}」补一个明确的第一步`, `历史上这个任务被标记为「太难」${hard} 次，缺少第一步是常见卡点。`, 25);
     }
   }
-  const slow = db.prepare(`SELECT t.* FROM tasks t JOIN plans p ON p.id = t.plan_id
-    WHERE p.user_id = ? AND t.status = 'done' AND t.completed_at IS NOT NULL AND t.due_at IS NOT NULL`).all(uid);
+  const slow = db.prepare(`SELECT t.* FROM tasks t
+    WHERE COALESCE(NULLIF(t.user_id,''), (SELECT p.user_id FROM plans p WHERE p.id = t.plan_id)) = ?
+      AND t.status = 'done' AND t.completed_at IS NOT NULL AND t.due_at IS NOT NULL`).all(uid);
   for (const raw of slow) {
     const t = decRow('tasks', raw);
     const diffMin = Math.round((Date.parse(t.completed_at) - Date.parse(t.due_at)) / 60000);
@@ -512,7 +567,8 @@ function refreshSuggestions(uid) {
 }
 function bootstrap(uid) {
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
-  const plans = db.prepare('SELECT * FROM plans WHERE user_id = ? ORDER BY target_date DESC, created_at DESC').all(uid);
+  const allPlanRows = db.prepare('SELECT * FROM plans WHERE user_id = ? ORDER BY sort_order, created_at DESC').all(uid);
+  const plans = allPlanRows.filter((r) => !String(r.id).startsWith('inbox-'));
   const withTasks = plans.map((raw) => {
     const p = decRow('plans', raw);
     return {
@@ -520,7 +576,23 @@ function bootstrap(uid) {
       tasks: db.prepare('SELECT * FROM tasks WHERE plan_id = ? ORDER BY sort_order, created_at').all(p.id).map((t) => decRow('tasks', t))
     };
   });
-  return { user, plans: withTasks, suggestions: suggestionsFor(uid), backlog: listBacklog(uid) };
+  const standaloneTasks = db.prepare("SELECT * FROM tasks WHERE user_id = ? AND (plan_id IS NULL OR plan_id = '' OR plan_id LIKE 'inbox-%') ORDER BY sort_order, created_at")
+    .all(uid).map((t) => decRow('tasks', t));
+  const steps = {};
+  for (const row of db.prepare('SELECT task_id, step_no, content FROM task_steps ORDER BY step_no').all()) {
+    (steps[row.task_id] ||= []).push({ no: row.step_no, content: vault.dec(row.content) });
+  }
+  const uname = usernameOf(uid);
+  const prof = profileOf(uid);
+  return {
+    user, plans: withTasks, standaloneTasks, steps,
+    suggestions: suggestionsFor(uid), backlog: listBacklog(uid),
+    account: {
+      username: uname, nickname: prof.nickname || uname,
+      role: isAdmin(uid) ? 'admin' : 'user', isAdmin: isAdmin(uid), isSuper: isSuper(uid),
+      lastLoginAt: prof.last_login_at || null
+    }
+  };
 }
 function send(res, status, body, type = 'application/json; charset=utf-8') {
   res.writeHead(status, { 'Content-Type': type });
@@ -575,16 +647,20 @@ function maybeAutoBackup(uid) {
 }
 
 // 导出/导入只覆盖当前账号的数据空间，绝不携带账号凭证，避免跨账号泄露
-const DATA_TABLES = ['backlog_items', 'plans', 'ai_analyses', 'tasks', 'reminders', 'logs', 'suggestions'];
+const DATA_TABLES = ['backlog_items', 'plans', 'ai_analyses', 'tasks', 'task_steps', 'reminders', 'logs', 'suggestions'];
+// 任务归属：优先 tasks.user_id，兼容旧数据从关联计划推断；无计划任务也归当前账号。
+const TASK_OWNER_SQL = "COALESCE(NULLIF(user_id,''), (SELECT p.user_id FROM plans p WHERE p.id = tasks.plan_id)) = ?";
+const TASK_IDS_SQL = `SELECT id FROM tasks WHERE ${TASK_OWNER_SQL}`;
 // 每张表的「属于某个账号」的查询，导出与按账号恢复共用，确保永不跨账号取数
 const EXPORT_SCOPES = {
   plans: 'SELECT * FROM plans WHERE user_id = ?',
   backlog_items: 'SELECT * FROM backlog_items WHERE user_id = ?',
   suggestions: 'SELECT * FROM suggestions WHERE user_id = ?',
   ai_analyses: 'SELECT a.* FROM ai_analyses a JOIN backlog_items b ON b.id = a.backlog_id WHERE b.user_id = ?',
-  tasks: 'SELECT x.* FROM tasks x JOIN plans p ON p.id = x.plan_id WHERE p.user_id = ?',
-  reminders: 'SELECT x.* FROM reminders x JOIN tasks t2 ON t2.id = x.task_id JOIN plans p ON p.id = t2.plan_id WHERE p.user_id = ?',
-  logs: 'SELECT x.* FROM logs x JOIN tasks t2 ON t2.id = x.task_id JOIN plans p ON p.id = t2.plan_id WHERE p.user_id = ?'
+  tasks: `SELECT * FROM tasks WHERE ${TASK_OWNER_SQL}`,
+  task_steps: `SELECT * FROM task_steps WHERE task_id IN (${TASK_IDS_SQL})`,
+  reminders: `SELECT * FROM reminders WHERE task_id IN (${TASK_IDS_SQL})`,
+  logs: `SELECT * FROM logs WHERE task_id IN (${TASK_IDS_SQL})`
 };
 function exportBundle(password, uid) {
   const payload = { app: 'plan-timer', version: 2, exportedAt: nowISO(), tables: {} };
@@ -599,9 +675,10 @@ function applyTables(tables, uid, mode) {
   try {
     if (replace) {
       db.prepare('DELETE FROM suggestions WHERE user_id = ?').run(uid);
-      db.prepare(`DELETE FROM logs WHERE task_id IN (SELECT t.id FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE p.user_id=?)`).run(uid);
-      db.prepare(`DELETE FROM reminders WHERE task_id IN (SELECT t.id FROM tasks t JOIN plans p ON p.id=t.plan_id WHERE p.user_id=?)`).run(uid);
-      db.prepare(`DELETE FROM tasks WHERE plan_id IN (SELECT id FROM plans WHERE user_id=?)`).run(uid);
+      db.prepare(`DELETE FROM task_steps WHERE task_id IN (${TASK_IDS_SQL})`).run(uid);
+      db.prepare(`DELETE FROM logs WHERE task_id IN (${TASK_IDS_SQL})`).run(uid);
+      db.prepare(`DELETE FROM reminders WHERE task_id IN (${TASK_IDS_SQL})`).run(uid);
+      db.prepare(`DELETE FROM tasks WHERE ${TASK_OWNER_SQL}`).run(uid);
       db.prepare('DELETE FROM ai_analyses WHERE backlog_id IN (SELECT id FROM backlog_items WHERE user_id=?)').run(uid);
       db.prepare('DELETE FROM plans WHERE user_id = ?').run(uid);
       db.prepare('DELETE FROM backlog_items WHERE user_id = ?').run(uid);
@@ -700,23 +777,33 @@ async function handle(req, res) {
     if (!r.ok) { audit('RATE_LIMIT', ip, 'register'); return send(res, 429, { error: '注册太频繁，请稍后再试' }); }
     const b = await readBody(req);
     const username = String(b.username || '').trim();
+    const nickname = String(b.nickname || '').trim() || username;
     const password = String(b.password || '');
-    if (username.length < 2 || username.length > 40 || /[\r\n<>\"'&]/.test(username)) {
-      return send(res, 400, { error: '账号名需为 2–40 个字符，且不能包含特殊符号' });
+    // 兼容未带确认密码的旧客户端；前端注册页始终会传这两个字段。
+    const confirm = b.confirmPassword ? String(b.confirmPassword) : password;
+    if (!/^[\u4e00-\u9fa5A-Za-z0-9_]{2,40}$/.test(username)) {
+      return send(res, 400, { error: '账号需为 2–40 位中文、字母、数字或下划线' });
     }
-    if (password.length < 8 || password.length > 128) return send(res, 400, { error: '密码需为 8–128 位' });
+    if (nickname.length < 1 || nickname.length > 24 || /[<>"'&\r\n]/.test(nickname)) {
+      return send(res, 400, { error: '昵称需为 1–24 个字符，且不能包含特殊符号' });
+    }
+    if (password.length < 8 || password.length > 128 || /\s/.test(password)) return send(res, 400, { error: '密码需为 8–128 位且不含空格' });
+    if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password)) return send(res, 400, { error: '密码需同时包含字母和数字' });
+    if (password !== confirm) return send(res, 400, { error: '两次输入的密码不一致' });
     if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
     if (accountByUsername(username)) return send(res, 409, { error: '这个账号名已被使用，请换一个或直接登录' });
     // 每个账号创建独立的数据空间（user），彼此隔离
     const userId = randomUUID();
-    db.prepare('INSERT INTO users (id, username, name) VALUES (?, ?, ?)').run(userId, username, username);
+    db.prepare('INSERT INTO users (id, username, name) VALUES (?, ?, ?)').run(userId, username, nickname);
     db.prepare('INSERT INTO accounts (id, username, password_hash, user_id) VALUES (?, ?, ?, ?)')
       .run(randomUUID(), username, hashPassword(password), userId);
+    ensureProfile(userId, username);
+    db.prepare('UPDATE user_profiles SET nickname = ?, last_login_at = ? WHERE user_id = ?').run(nickname, nowISO(), userId);
     const token = createSession(userId);
     setCookie(res, token);
     audit('REGISTER', ip, `user=${username}`);
     scheduleBackup('register');
-    return send(res, 200, { ok: true, username, userId });
+    return send(res, 200, { ok: true, username, nickname, userId });
   }
 
   if (method === 'POST' && p === '/api/auth/login') {
@@ -741,6 +828,7 @@ async function handle(req, res) {
     }
     clearLoginFail(failKey);
     const token = createSession(acc.user_id);
+    touchLogin(acc.user_id);
     setCookie(res, token);
     audit('LOGIN_OK', ip, `user=${username}`);
     return send(res, 200, { ok: true, username: acc.username });
@@ -758,8 +846,26 @@ async function handle(req, res) {
     return send(res, 200, { ok: true });
   }
   if (method === 'GET' && p === '/api/account') {
-    const acc = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(session.userId);
-    return send(res, 200, { username: acc?.username || session.user?.username || '', hasPassword: true });
+    const uname = usernameOf(session.userId);
+    const prof = profileOf(session.userId);
+    return send(res, 200, {
+      username: uname, nickname: prof.nickname || uname,
+      role: isAdmin(session.userId) ? 'admin' : 'user',
+      isAdmin: isAdmin(session.userId), isSuper: isSuper(session.userId),
+      lastLoginAt: prof.last_login_at || null, hasPassword: true
+    });
+  }
+  if (method === 'POST' && p === '/api/account/nickname') {
+    const b = await readBody(req);
+    const nickname = String(b.nickname || '').trim();
+    if (nickname.length < 1 || nickname.length > 24 || /[<>"'&\r\n]/.test(nickname)) {
+      return send(res, 400, { error: '昵称需为 1–24 个字符，且不能包含特殊符号' });
+    }
+    ensureProfile(session.userId, usernameOf(session.userId));
+    db.prepare('UPDATE user_profiles SET nickname = ? WHERE user_id = ?').run(nickname, session.userId);
+    db.prepare('UPDATE users SET name = ? WHERE id = ?').run(nickname, session.userId);
+    scheduleBackup('nickname');
+    return send(res, 200, { ok: true, nickname });
   }
   if (method === 'POST' && p === '/api/account/password') {
     const b = await readBody(req);
@@ -767,9 +873,13 @@ async function handle(req, res) {
     if (!acc) return send(res, 400, { error: '账号不存在' });
     const oldPwd = String(b.oldPassword || '');
     const newPwd = String(b.newPassword || '');
-    if (newPwd.length < 8 || newPwd.length > 128) return send(res, 400, { error: '新密码需为 8–128 位' });
+    const confirm = b.confirmPassword ? String(b.confirmPassword) : newPwd;
+    if (newPwd.length < 8 || newPwd.length > 128 || /\s/.test(newPwd)) return send(res, 400, { error: '新密码需为 8–128 位且不含空格' });
+    if (!/[A-Za-z]/.test(newPwd) || !/[0-9]/.test(newPwd)) return send(res, 400, { error: '新密码需同时包含字母和数字' });
+    if (newPwd !== confirm) return send(res, 400, { error: '两次输入的密码不一致' });
     if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
-    if (oldPwd.length > 128 || !verifyPassword(oldPwd, acc.password_hash)) return send(res, 400, { error: '当前密码不正确' });
+    // 传了当前密码就一并校验（兼容旧客户端）；新修改密码页凭会话 + 验证码即可
+    if (oldPwd && (oldPwd.length > 128 || !verifyPassword(oldPwd, acc.password_hash))) return send(res, 400, { error: '当前密码不正确' });
     db.prepare('UPDATE accounts SET password_hash = ? WHERE id = ?').run(hashPassword(newPwd), acc.id);
     // 改密后让该账号的其他设备会话全部失效，只保留当前这一台
     db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(session.userId, session.token);
@@ -791,11 +901,104 @@ async function handle(req, res) {
   if (method === 'GET' && p === '/api/status') return send(res, 200, { locked: false, hasPassword: true });
   if (method === 'GET' && p === '/api/bootstrap') return send(res, 200, bootstrap(uid));
 
+  // ---------- 维护模块：用户列表 / 管理员权限 / 重置密码（仅管理员） ----------
+  if (method === 'GET' && p === '/api/admin/users') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const rows = db.prepare(`SELECT a.user_id, a.username, COALESCE(NULLIF(pr.nickname,''), a.username) AS nickname,
+      COALESCE(pr.role,'user') AS role, pr.last_login_at
+      FROM accounts a LEFT JOIN user_profiles pr ON pr.user_id = a.user_id ORDER BY a.created_at`).all();
+    return send(res, 200, rows.map((r, i) => ({
+      no: i + 1, userId: r.user_id, username: r.username, nickname: r.nickname,
+      role: isSuper(r.user_id) ? 'admin' : r.role,
+      lastLoginAt: r.last_login_at || null, isSuper: isSuper(r.user_id)
+    })));
+  }
+  const adminMatch = p.match(/^\/api\/admin\/users\/([^/]+)\/(role|reset-password)$/);
+  if (method === 'POST' && adminMatch) {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const [, targetId, action] = adminMatch;
+    const target = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(targetId);
+    if (!target) return send(res, 404, { error: '用户不存在' });
+    if (action === 'role') {
+      if (isSuper(targetId)) return send(res, 400, { error: '超级账号权限不可修改' });
+      const b = await readBody(req);
+      const role = b.role === 'admin' ? 'admin' : 'user';
+      ensureProfile(targetId, target.username);
+      db.prepare('UPDATE user_profiles SET role = ? WHERE user_id = ?').run(role, targetId);
+      audit('ADMIN_ROLE', ip, `target=${target.username} role=${role}`);
+      return send(res, 200, { ok: true, role });
+    }
+    const def = String(env.RESET_PASSWORD || DEFAULT_RESET_PASSWORD);
+    if (def.length < 8) return send(res, 500, { error: '未配置默认重置密码' });
+    db.prepare('UPDATE accounts SET password_hash = ? WHERE user_id = ?').run(hashPassword(def), targetId);
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
+    audit('ADMIN_RESET_PWD', ip, `target=${target.username}`);
+    scheduleBackup('admin-reset');
+    return send(res, 200, { ok: true });
+  }
+
+  // ---------- 功能改进模块：所有人可见，提交人可改，超级账号可标记已解决 ----------
+  if (method === 'GET' && p === '/api/requests') {
+    const rows = db.prepare('SELECT * FROM feature_requests ORDER BY created_at DESC').all();
+    return send(res, 200, rows.map((r, i) => ({
+      no: i + 1, id: r.id, author: r.author,
+      description: vault.dec(r.description), expected: vault.dec(r.expected),
+      status: r.status, createdAt: r.created_at, resolvedAt: r.resolved_at,
+      mine: r.user_id === uid, canResolve: isSuper(uid) && r.status !== 'resolved',
+      canEdit: (r.user_id === uid || isAdmin(uid)) && r.status !== 'resolved'
+    })));
+  }
+  if (method === 'POST' && p === '/api/requests') {
+    const b = await readBody(req);
+    const description = String(b.description || '').trim();
+    const expected = String(b.expected || '').trim();
+    if (description.length < 4 || description.length > 600) return send(res, 400, { error: '问题描述需为 4–600 字' });
+    if (expected.length > 600) return send(res, 400, { error: '期望结果不能超过 600 字' });
+    const id = randomUUID();
+    db.prepare('INSERT INTO feature_requests (id, user_id, author, description, expected, status) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, uid, usernameOf(uid) || '我', vault.enc(description), expected ? vault.enc(expected) : null, 'open');
+    return send(res, 201, { id });
+  }
+  const reqMatch = p.match(/^\/api\/requests\/([^/]+)\/(update|delete|resolve)$/);
+  if (method === 'POST' && reqMatch) {
+    const [, id, action] = reqMatch;
+    const row = db.prepare('SELECT * FROM feature_requests WHERE id = ?').get(id);
+    if (!row) return send(res, 404, { error: '建议不存在' });
+    if (action === 'resolve') {
+      if (!isSuper(uid)) return send(res, 403, { error: '只有超级账号可以标记已解决' });
+      db.prepare("UPDATE feature_requests SET status = 'resolved', resolved_at = ?, resolved_by = ? WHERE id = ?")
+        .run(nowISO(), usernameOf(uid), id);
+      return send(res, 200, { ok: true, status: 'resolved' });
+    }
+    if (row.user_id !== uid && !isAdmin(uid)) return send(res, 403, { error: '只有提交人可以修改这条建议' });
+    if (row.status === 'resolved') return send(res, 400, { error: '已解决的建议不能修改' });
+    if (action === 'delete') {
+      db.prepare('DELETE FROM feature_requests WHERE id = ?').run(id);
+      return send(res, 200, { ok: true });
+    }
+    const b = await readBody(req);
+    const description = String(b.description || '').trim();
+    const expected = String(b.expected || '').trim();
+    if (description.length < 4 || description.length > 600) return send(res, 400, { error: '问题描述需为 4–600 字' });
+    if (expected.length > 600) return send(res, 400, { error: '期望结果不能超过 600 字' });
+    db.prepare('UPDATE feature_requests SET description = ?, expected = ? WHERE id = ?')
+      .run(vault.enc(description), expected ? vault.enc(expected) : null, id);
+    return send(res, 200, { ok: true });
+  }
+
+  if (method === 'GET' && p.startsWith('/api/tasks/') && p.endsWith('/steps')) {
+    const id = p.split('/')[3];
+    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
+    return send(res, 200, db.prepare('SELECT step_no, content FROM task_steps WHERE task_id = ? ORDER BY step_no').all(id)
+      .map((r) => ({ no: r.step_no, content: vault.dec(r.content) })));
+  }
+
   if (method === 'POST' && p === '/api/plans') {
     const b = await readBody(req);
     const id = randomUUID();
-    db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, parent_id, source_backlog_id, priority) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, uid, b.type || 'day', vault.enc(b.title || '未命名计划'), b.targetDate || new Date().toISOString().slice(0, 10), b.parentId || null, b.sourceBacklogId || null, priorityOf(b.priority));
+    const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM plans WHERE user_id = ?').get(uid).m) + 1;
+    db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, parent_id, source_backlog_id, priority, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, uid, b.type || 'day', vault.enc(b.title || '未命名计划'), b.targetDate || new Date().toISOString().slice(0, 10), b.parentId || null, b.sourceBacklogId || null, priorityOf(b.priority), nextOrder);
     scheduleBackup('plan');
     return send(res, 201, { id });
   }
@@ -821,18 +1024,61 @@ async function handle(req, res) {
 
   if (method === 'POST' && p === '/api/tasks') {
     const b = await readBody(req);
-    const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(b.planId, uid);
-    if (!plan) return send(res, 400, { error: '所属计划不存在' });
+    const planId = String(b.planId || '').trim();
+    if (planId) {
+      const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(planId, uid);
+      if (!plan) return send(res, 400, { error: '所属计划不存在' });
+    }
+    const storedPlanId = planId || ensureInbox(uid);
+    const steps = Array.isArray(b.steps) ? b.steps.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 20) : [];
+    const firstStep = steps[0] || String(b.firstStep || '').trim();
     const id = randomUUID();
     const due = b.dueAt ? new Date(b.dueAt).toISOString() : null;
     const scheduled = b.scheduledAt ? new Date(b.scheduledAt).toISOString() : due;
     const estimate = Number(b.estimateMinutes) || 25;
-    db.prepare('INSERT INTO tasks (id, plan_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, b.planId, b.parentTaskId || null, b.sourceBacklogId || null, vault.enc(b.title || '未命名任务'), b.firstStep ? vault.enc(b.firstStep) : null, priorityOf(b.priority), estimate, scheduled, due, due, 0);
+    const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
+    db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, storedPlanId, uid, b.parentTaskId || null, b.sourceBacklogId || null, vault.enc(b.title || '未命名任务'), firstStep ? vault.enc(firstStep) : null, priorityOf(b.priority), estimate, scheduled, due, due, nextOrder);
+    if (steps.length) {
+      const st = db.prepare('INSERT INTO task_steps (id, task_id, step_no, content) VALUES (?, ?, ?, ?)');
+      steps.forEach((s, i) => st.run(randomUUID(), id, i + 1, vault.enc(s)));
+    }
     createReminders({ id, due_at: due });
     logEvent(id, 'created', null, { estimate_minutes: estimate });
     scheduleBackup('task');
     return send(res, 201, { id });
+  }
+
+  // 优先级顺序可上下移动：与相邻项交换 sort_order，两个列表各自独立。
+  const moveMatch = p.match(/^\/api\/(plans|tasks)\/([^/]+)\/move$/);
+  if (method === 'POST' && moveMatch) {
+    const [, kind, id] = moveMatch;
+    const b = await readBody(req);
+    const dir = b.direction === 'up' ? 'up' : 'down';
+    const table = kind === 'plans' ? 'plans' : 'tasks';
+    const scope = kind === 'plans'
+      ? db.prepare('SELECT id, sort_order FROM plans WHERE id = ? AND user_id = ?').get(id, uid)
+      : db.prepare(`SELECT id, sort_order FROM tasks WHERE id = ? AND ${TASK_OWNER_SQL}`).get(id, uid);
+    if (!scope) return send(res, 404, { error: '条目不存在' });
+    const ordered = kind === 'plans'
+      ? db.prepare("SELECT id, sort_order FROM plans WHERE user_id = ? AND id NOT LIKE 'inbox-%' ORDER BY sort_order, created_at").all(uid)
+      : db.prepare(`SELECT id, sort_order FROM tasks WHERE ${TASK_OWNER_SQL} ORDER BY sort_order, created_at`).all(uid);
+    const idx = ordered.findIndex((r) => r.id === id);
+    const swap = ordered[idx + (dir === 'up' ? -1 : 1)];
+    if (!swap) return send(res, 200, { ok: true, moved: false });
+    const a = Number(ordered[idx].sort_order) || 0;
+    const c = Number(swap.sort_order) || 0;
+    const stmt = db.prepare(`UPDATE ${table} SET sort_order = ? WHERE id = ?`);
+    if (a === c) {
+      // sort_order 相同时用 id 稳定排序，交换成可区分的值
+      stmt.run(c + 1, id);
+      stmt.run(c, swap.id);
+    } else {
+      stmt.run(c, id);
+      stmt.run(a, swap.id);
+    }
+    scheduleBackup('move');
+    return send(res, 200, { ok: true, moved: true, direction: dir });
   }
 
   const taskAction = p.match(/^\/api\/tasks\/([^/]+)\/(start|pause|resume|delay|complete|void|delete)$/);
@@ -922,15 +1168,15 @@ async function handle(req, res) {
   }
 
   if (method === 'GET' && p === '/api/reminders') {
-    const rows = db.prepare(`SELECT r.* FROM reminders r
-      JOIN tasks t ON t.id = r.task_id JOIN plans pl ON pl.id = t.plan_id
-      WHERE pl.user_id = ? ORDER BY r.trigger_at`).all(uid);
+    const rows = db.prepare(`SELECT r.* FROM reminders r JOIN tasks t ON t.id = r.task_id
+      WHERE COALESCE(NULLIF(t.user_id,''), (SELECT p.user_id FROM plans p WHERE p.id = t.plan_id)) = ?
+      ORDER BY r.trigger_at`).all(uid);
     const list = rows.map((r) => {
       const t = getTask(r.task_id);
       return { ...r, task: t ? { id: t.id, title: t.title } : null, copy: t ? reminderCopy(r.stage, t) : null };
     });
-    const done = db.prepare(`SELECT count(*) AS n FROM tasks t JOIN plans pl ON pl.id = t.plan_id
-      WHERE pl.user_id = ? AND t.status = 'done'`).get(uid).n;
+    const done = db.prepare(`SELECT count(*) AS n FROM tasks t
+      WHERE COALESCE(NULLIF(t.user_id,''), (SELECT p.user_id FROM plans p WHERE p.id = t.plan_id)) = ? AND t.status = 'done'`).get(uid).n;
     list.push({ stage: '日终', offset: null, trigger_at: null, channel: 'in_app', copy: reminderCopy('日终', {}), done });
     return send(res, 200, list);
   }
@@ -972,12 +1218,16 @@ async function handle(req, res) {
     }
     if (action === 'to-task') {
       const b = await readBody(req);
-      const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(b.planId, uid);
-      if (!plan) return send(res, 400, { error: '请选择要加入的执行计划' });
+      const planId = String(b.planId || '').trim();
+      if (planId) {
+        const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(planId, uid);
+        if (!plan) return send(res, 400, { error: '所属计划不存在' });
+      }
       const taskId = randomUUID();
       const title = vault.dec(item.title);
-      db.prepare('INSERT INTO tasks (id, plan_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(taskId, b.planId, id, item.title, item.title, item.priority, 25, 0);
+      const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
+      db.prepare('INSERT INTO tasks (id, plan_id, user_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(taskId, planId || ensureInbox(uid), uid, id, item.title, item.title, item.priority, 25, nextOrder);
       logEvent(taskId, 'created', null, { source: 'backlog', title });
       db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
       scheduleBackup('backlog-to-task');
@@ -992,10 +1242,10 @@ async function handle(req, res) {
       db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, source_backlog_id, priority) VALUES (?, ?, ?, ?, ?, ?, ?)')
         .run(planId, uid, type, item.title, new Date().toISOString().slice(0, 10), id, item.priority);
       const steps = Array.isArray(payload.decomposition) ? payload.decomposition : [];
-      const stmt = db.prepare('INSERT INTO tasks (id, plan_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+      const stmt = db.prepare('INSERT INTO tasks (id, plan_id, user_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
       steps.forEach((s, i) => {
         const step = s.step || `步骤 ${i + 1}`;
-        stmt.run(randomUUID(), planId, id, vault.enc(step), vault.enc(s.step || ''), item.priority, Number(s.minutes) || 25, i);
+        stmt.run(randomUUID(), planId, uid, id, vault.enc(step), vault.enc(s.step || ''), item.priority, Number(s.minutes) || 25, i);
       });
       db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
       scheduleBackup('backlog-promote');
