@@ -27,6 +27,9 @@ const fmtTime = (iso) => {
   for (const x of CN_FMT.formatToParts(d)) parts[x.type] = x.value;
   return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
 };
+// 计划时间段用 datetime-local 存储；列表只需要「截止日期」，取日期部分即可（兼容旧数据 YYYY-MM-DD）。
+const dateOnly = (v) => String(v ?? '').slice(0, 10);
+const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 
 let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [] };
 let caps = { requests: false, admin: false, logs: false, resetReq: false };
@@ -205,10 +208,12 @@ function renderPlans() {
     const done = (p.tasks || []).filter((t) => t.status === 'done').length;
     const voided = p.status === 'voided';
     const source = p.source_backlog_id && bm[p.source_backlog_id] ? ` · 来自预备：${esc(bm[p.source_backlog_id])}` : '';
+    const due = dateOnly(p.target_date);
+    const dueText = due ? ` · 截止 ${esc(due)}` : '';
     const acts = voided ? '' : `<button data-plan-act="void" data-id="${esc(p.id)}">作废</button><button data-plan-act="delete" data-id="${esc(p.id)}">删除</button>`;
     return `<div class="item ${voided ? 'voided' : ''}" data-id="${esc(p.id)}">
       <div class="item-title">${priorityTag(p.priority)}<span>${esc(p.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}</div>
-      <div class="item-meta"><span>${typeName[p.type] || p.type} · ${esc(p.target_date)}</span><span><b>${done}/${(p.tasks || []).length}</b> 完成</span>${source ? `<span>${source}</span>` : ''}</div>
+      <div class="item-meta"><span>${typeName[p.type] || p.type}${dueText}</span><span><b>${done}/${(p.tasks || []).length}</b> 完成</span>${source ? `<span>${source}</span>` : ''}</div>
       ${itemActions(p.id, 'plans', voided, acts)}
     </div>`;
   }).join('') || '<div class="muted">还没有计划，先加一个</div>';
@@ -316,39 +321,68 @@ function renderExecution() {
   $('summaryText').textContent = summaryCache[t.id] || (t.status === 'done' ? gentleSummaryLocal(t) : null) || '完成任务后自动生成汇总描述。';
 }
 
+// 预备池：状态筛选 + 结构化卡片（收集信息 → 分析结果 → 明确去向）
+let poolFilter = 'all';
+const POOL_STATUS = { idea: '待分析', analyzed: '已分析', promoted: '已转正', dropped: '已放弃' };
+const POOL_URGENCY = { urgent_important: '紧急且重要', urgent_not_important: '紧急不重要', not_urgent_important: '重要不紧急', not_urgent_not_important: '不紧急不重要' };
 function renderBacklog() {
   const items = state.backlog || [];
-  const planOptions = '<option value="">无（独立任务）</option>' + state.plans.filter((p) => p.status !== 'voided').map((p) => `<option value="${esc(p.id)}">${esc(p.title)}</option>`).join('');
-  $('backlogList').innerHTML = items.map((b) => {
+  const n = (s) => items.filter((b) => b.status === s).length;
+  $('backlogStats').innerHTML = `共 <b>${items.length}</b> 条　·　待分析 <b>${n('idea')}</b>　·　已分析 <b>${n('analyzed')}</b>　·　已转正 <b>${n('promoted')}</b>`;
+  const shown = poolFilter === 'all' ? items : items.filter((b) => b.status === poolFilter);
+  $('backlogList').innerHTML = shown.map((b) => {
     const a = b.analysis;
-    const urgencyLabel = { urgent_important: '紧急且重要', urgent_not_important: '紧急不重要', not_urgent_important: '重要不紧急', not_urgent_not_important: '不紧急不重要' }[b.urgency] || b.urgency;
-    const statusLabel = { idea: '待分析', analyzed: '已分析', promoted: '已转正', dropped: '已放弃' }[b.status] || b.status;
     const canUse = b.status !== 'promoted' && b.status !== 'dropped';
-    return `<div class="card">
-      <div class="tag">${esc(urgencyLabel)} · ${priorityTag(b.priority)} · ${esc(statusLabel)}${a ? ` · ${esc(providerLabel(a.provider))}` : ''}</div>
-      <div class="title">${esc(b.title)}</div>
-      ${b.notes ? `<div class="body">${esc(b.notes)}</div>` : ''}
-      ${a ? `<div class="body"><b>建议</b>：${esc(a.summary)}</div>
-        <div class="reason"><b>拆解</b><br>${(a.decomposition || []).map((s, i) => `${i + 1}. ${esc(s.step)}（${s.minutes} 分）— ${esc(s.reason)}`).join('<br>')}</div>
-        <div class="reason"><b>周期</b>：${esc(a.cycle?.label || '')} — ${esc(a.cycle?.reason || '')}</div>
-        <div class="reason"><b>技能补齐</b><br>${(a.skills || []).map((s) => `· ${esc(s.name)}（${esc(s.level)}，${s.minutes} 分）：${esc(s.suggestion)}｜${esc(s.reason)}`).join('<br>')}</div>` : '<div class="body">还没有分析，点「分析建议」看拆解、周期和技能补齐路径。</div>'}
-      ${canUse ? `<div class="to-task"><select data-ttplan="${esc(b.id)}">${planOptions}</select><button data-act="to-task" data-id="${esc(b.id)}">转为任务</button></div>` : ''}
-      <div class="actions">
-        ${canUse ? `<button data-act="analyze" data-id="${esc(b.id)}">${a ? '重新分析' : '分析建议'}</button><button data-act="promote" data-id="${esc(b.id)}">转为计划</button><button data-act="drop" data-id="${esc(b.id)}">放弃</button>` : ''}
+    const steps = a?.decomposition || [];
+    const skills = a?.skills || [];
+    const minutes = steps.reduce((s, x) => s + (Number(x.minutes) || 0), 0);
+    const analysis = a ? `<div class="pool-analysis">
+      <div class="pool-analysis-head"><span class="pool-kicker">分析结果</span><span class="muted">${esc(providerLabel(a.provider))}</span></div>
+      <p class="pool-summary">${esc(a.summary || '—')}</p>
+      <div class="pool-analysis-grid">
+        <div class="pool-block">
+          <span class="pool-kicker">拆解步骤 · ${steps.length} 步 / 约 ${minutes} 分钟</span>
+          ${steps.length ? `<ol class="pool-steps">${steps.map((s, i) => `<li><b>${i + 1}.</b><span>${esc(s.step)}</span><em>${Number(s.minutes) || 0} 分</em><small>${esc(s.reason || '')}</small></li>`).join('')}</ol>` : '<p class="muted">暂无拆解</p>'}
+        </div>
+        <div class="pool-block">
+          <span class="pool-kicker">预计周期</span>
+          <p class="pool-cycle">${esc(a.cycle?.label || '—')}</p>
+          <p class="muted">${esc(a.cycle?.reason || '')}</p>
+        </div>
+      </div>
+      ${skills.length ? `<div class="pool-block"><span class="pool-kicker">技能补齐</span><ul class="pool-skills">${skills.map((s) => `<li><b>${esc(s.name)}</b><em>${esc(s.level)} · ${Number(s.minutes) || 0} 分</em><span>${esc(s.suggestion)}｜${esc(s.reason)}</span></li>`).join('')}</ul></div>` : ''}
+    </div>` : '<div class="pool-empty muted">还没有分析。点「分析建议」得到拆解步骤、预计周期和技能补齐路径。</div>';
+    const facts = [
+      b.notes ? ['背景 / 约束', b.notes] : null,
+      b.desired_outcome ? ['完成标准', b.desired_outcome] : null
+    ].filter(Boolean);
+    return `<article class="pool-card ${esc(b.status)}">
+      <div class="pool-top"><h3 class="pool-title">${esc(b.title)}</h3><span class="pool-status ${esc(b.status)}">${esc(POOL_STATUS[b.status] || b.status)}</span></div>
+      <div class="pool-tags"><span class="pool-tag">${esc(POOL_URGENCY[b.urgency] || b.urgency)}</span>${priorityTag(b.priority)}</div>
+      ${facts.length ? `<dl class="pool-facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>` : ''}
+      ${analysis}
+      <div class="pool-actions">
+        ${canUse ? `<button data-act="analyze" data-id="${esc(b.id)}" class="${a ? '' : 'primary'}">${a ? '重新分析' : '分析建议'}</button>
+        <button data-act="to-task" data-id="${esc(b.id)}" class="${a ? 'primary' : ''}">转为独立任务</button>
+        ${a ? `<button data-act="promote" data-id="${esc(b.id)}">转为计划</button>` : ''}` : ''}
+      </div>
+      <div class="pool-actions pool-minor">
+        ${canUse && a ? `<button data-act="delete-analysis" data-id="${esc(b.id)}">删除分析</button>` : ''}
+        ${canUse ? `<button data-act="drop" data-id="${esc(b.id)}">放弃</button>` : ''}
         <button data-act="delete" data-id="${esc(b.id)}">删除记录</button>
       </div>
-    </div>`;
-  }).join('') || '<div class="muted">预备池是空的，先随手加一件想做的事</div>';
+    </article>`;
+  }).join('') || '<div class="muted pool-none">这里还没有记录，先用上面的表单随手加一件想做的事</div>';
   $('backlogList').querySelectorAll('button[data-act]').forEach((btn) => {
     btn.onclick = async () => {
       const act = btn.dataset.act;
-      const body = act === 'to-task' ? { planId: btn.parentElement.querySelector('select[data-ttplan]')?.value || '' } : {};
       if (act === 'delete' && !confirm('确定删除这条预备计划记录？')) return;
+      if (act === 'delete-analysis' && !confirm('删除这份分析结果？删除后可重新分析。')) return;
       if (act === 'promote' && !confirm('将按分析结果生成正式计划与任务，确定转为计划？')) return;
       try {
-        const r = await api(`/api/backlog/${btn.dataset.id}/${act}`, 'POST', body);
+        const r = await api(`/api/backlog/${btn.dataset.id}/${act}`, 'POST', {});
         if (act === 'promote') alert(`已转为执行计划，生成 ${r.tasks} 个任务`);
-        if (act === 'to-task') alert(`已转为任务：${r.title}`);
+        if (act === 'to-task') alert(`已转为独立任务：${r.title}`);
         await load();
       } catch (e) { alert(e.message); }
     };
@@ -732,8 +766,17 @@ $('addStepBtn').onclick = () => addStepInput();
 // ---------- 主流程事件 ----------
 $('planForm').addEventListener('submit', async (e) => {
   e.preventDefault();
+  const startAt = $('planStart').value;
+  const endAt = $('planEnd').value;
+  if (startAt && endAt && endAt < startAt) { alert('截止时间不能早于开始时间，请调整时间段'); return; }
+  if (endAt && !startAt) { alert('请同时填写开始时间'); return; }
   try {
-    await api('/api/plans', 'POST', { type: $('planType').value, title: $('planTitle').value, targetDate: $('planDate').value || new Date().toISOString().slice(0, 10), priority: $('planPriority').value });
+    await api('/api/plans', 'POST', {
+      type: $('planType').value, title: $('planTitle').value,
+      startDate: startAt || null,
+      targetDate: endAt || localDay(),
+      priority: $('planPriority').value
+    });
     $('planTitle').value = ''; toggleForm($('planForm'), $('addPlanBtn'), '+ 新建计划', '收起表单');
     await load();
   } catch (err) { alert(err.message); }
@@ -793,13 +836,32 @@ $('requestForm').addEventListener('submit', async (e) => {
 });
 $('cancelEditReq').onclick = exitReqEdit;
 $('refreshRequests').onclick = () => loadRequests();
+$('poolFilters').querySelectorAll('button[data-pool-filter]').forEach((btn) => {
+  btn.onclick = () => {
+    poolFilter = btn.dataset.poolFilter;
+    $('poolFilters').querySelectorAll('button[data-pool-filter]').forEach((x) => x.classList.toggle('active', x === btn));
+    renderBacklog();
+  };
+});
 $('refreshReminders').onclick = loadReminders;
 $('refreshUsers').onclick = loadUsers;
 $('refreshResetReq').onclick = loadResetRequests;
 $('refreshSuggestions').onclick = async () => { try { await api('/api/suggestions/refresh', 'POST', {}); await load(); } catch (e) { alert(e.message); } };
 $('planSort').onchange = renderPlans;
 $('taskSort').onchange = renderTaskList;
-$('planDate').value = new Date().toISOString().slice(0, 10);
+(function () {
+  const day = localDay();
+  $('planStart').value = `${day}T09:00`;
+  $('planEnd').value = `${day}T18:00`;
+  // 时间段联动：截止不早于开始，开始不晚于截止
+  const syncRange = () => {
+    $('planEnd').min = $('planStart').value || '';
+    $('planStart').max = $('planEnd').value || '';
+  };
+  $('planStart').onchange = syncRange;
+  $('planEnd').onchange = syncRange;
+  syncRange();
+})();
 (function () { const d = new Date(); $('todayDate').textContent = `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日 · 周${['日','一','二','三','四','五','六'][d.getDay()]}`; })();
 setInterval(() => { if ($('activeTask').value) renderExecution(); }, 500);
 

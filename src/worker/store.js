@@ -16,6 +16,8 @@ const SESSION_DAYS = 7;
 // 会话空闲上限：20 分钟无任何操作即失效，必须重新输入验证码并点击登录，不允许静默自动登录。
 const SESSION_IDLE_MS = 20 * 60 * 1000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+// 北京时间日期（UTC+8 固定偏移，无夏令时），用于计划截止时间的兜底值。
+const cnDay = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
 const db = new SqlDb(ctx.storage.sql);
 const vault = createVault(db);
 const hostGate = createHostGate(env);
@@ -150,6 +152,7 @@ function initSchema() {
   ensure('accounts', 'user_id', 'TEXT');
   ensure('suggestions', 'user_id', 'TEXT');
   ensure('plans', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
+  ensure('plans', 'start_at', 'TEXT');
   ensure('tasks', 'user_id', 'TEXT');
   // 旧任务的归属从关联计划补齐，之后无计划任务也直接带 user_id。
   db.prepare(`UPDATE tasks SET user_id = COALESCE((SELECT p.user_id FROM plans p WHERE p.id = tasks.plan_id), '')
@@ -374,7 +377,7 @@ function ensureInbox(uid) {
   const id = inboxId(uid);
   if (!db.prepare('SELECT 1 FROM plans WHERE id = ? AND user_id = ?').get(id, uid)) {
     db.prepare("INSERT OR IGNORE INTO plans (id, user_id, type, title, target_date, status, sort_order) VALUES (?, ?, 'day', ?, ?, 'inbox', -1)")
-      .run(id, uid, vault.enc('未归类任务'), new Date().toISOString().slice(0, 10));
+      .run(id, uid, vault.enc('未归类任务'), cnDay());
   }
   return id;
 }
@@ -557,6 +560,8 @@ async function analyzeBacklog(rawItem, uid) {
       result.payload.warnings.push('这次由本地规则给出建议：模型暂不可用，内容仍然可用。');
     }
   } else result = localAnalyze(item, uid);
+  // 重新分析覆盖旧结果：只保留最新一份，避免卡片里出现多份互相矛盾的建议。
+  db.prepare('DELETE FROM ai_analyses WHERE backlog_id = ?').run(item.id);
   db.prepare('INSERT INTO ai_analyses (id, backlog_id, provider, payload) VALUES (?, ?, ?, ?)')
     .run(randomUUID(), item.id, result.provider, vault.enc(JSON.stringify(result.payload)));
   db.prepare("UPDATE backlog_items SET status = 'analyzed' WHERE id = ?").run(item.id);
@@ -1130,10 +1135,14 @@ async function handle(req, res) {
 
   if (method === 'POST' && p === '/api/plans') {
     const b = await readBody(req);
+    // 计划用时间段：start_at = 开始时间，target_date = 截止时间（兼容旧数据里的 YYYY-MM-DD 日期）。
+    const startAt = typeof b.startDate === 'string' ? b.startDate.slice(0, 16) : '';
+    const endAt = typeof b.targetDate === 'string' ? b.targetDate.slice(0, 16) : '';
+    if (startAt && endAt && endAt < startAt) return send(res, 400, { error: '截止时间不能早于开始时间' });
     const id = randomUUID();
     const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM plans WHERE user_id = ?').get(uid).m) + 1;
-    db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, parent_id, source_backlog_id, priority, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, uid, b.type || 'day', vault.enc(b.title || '未命名计划'), b.targetDate || new Date().toISOString().slice(0, 10), b.parentId || null, b.sourceBacklogId || null, priorityOf(b.priority), nextOrder);
+    db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, start_at, parent_id, source_backlog_id, priority, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(id, uid, b.type || 'day', vault.enc(b.title || '未命名计划'), endAt || cnDay(), startAt || null, b.parentId || null, b.sourceBacklogId || null, priorityOf(b.priority), nextOrder);
     scheduleBackup('plan');
     return send(res, 201, { id });
   }
@@ -1328,7 +1337,7 @@ async function handle(req, res) {
     return send(res, 201, { id });
   }
 
-  const backlogMatch = p.match(/^\/api\/backlog\/([^/]+)\/(analyze|promote|drop|delete|to-task)$/);
+  const backlogMatch = p.match(/^\/api\/backlog\/([^/]+)\/(analyze|delete-analysis|promote|drop|delete|to-task)$/);
   if (method === 'POST' && backlogMatch) {
     const [, id, action] = backlogMatch;
     const item = db.prepare('SELECT * FROM backlog_items WHERE id = ? AND user_id = ?').get(id, uid);
@@ -1345,6 +1354,13 @@ async function handle(req, res) {
       scheduleBackup('backlog-drop');
       return send(res, 200, { ok: true });
     }
+    if (action === 'delete-analysis') {
+      if (item.status === 'promoted' || item.status === 'dropped') return send(res, 400, { error: '已转正或已放弃的记录不能删除分析' });
+      db.prepare('DELETE FROM ai_analyses WHERE backlog_id = ?').run(id);
+      db.prepare("UPDATE backlog_items SET status = 'idea' WHERE id = ?").run(id);
+      scheduleBackup('backlog-delete-analysis');
+      return send(res, 200, { ok: true });
+    }
     if (action === 'analyze') {
       const h = limiters.heavy.check(ip);
       if (!h.ok) { audit('RATE_LIMIT', ip, 'analyze'); return send(res, 429, { error: '分析太频繁，请稍后再试' }); }
@@ -1352,17 +1368,12 @@ async function handle(req, res) {
       catch (err) { return send(res, 500, { error: publicError(err, '分析失败，请稍后重试') }); }
     }
     if (action === 'to-task') {
-      const b = await readBody(req);
-      const planId = String(b.planId || '').trim();
-      if (planId) {
-        const plan = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(planId, uid);
-        if (!plan) return send(res, 400, { error: '所属计划不存在' });
-      }
+      // 直接生成独立任务（挂在隐藏的 inbox 计划下），不再让用户先选择所属计划。
       const taskId = randomUUID();
       const title = vault.dec(item.title);
       const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
       db.prepare('INSERT INTO tasks (id, plan_id, user_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(taskId, planId || ensureInbox(uid), uid, id, item.title, item.title, item.priority, 25, nextOrder);
+        .run(taskId, ensureInbox(uid), uid, id, item.title, item.title, item.priority, 25, nextOrder);
       logEvent(taskId, 'created', null, { source: 'backlog', title });
       db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
       scheduleBackup('backlog-to-task');
@@ -1375,7 +1386,7 @@ async function handle(req, res) {
       const planId = randomUUID();
       const type = item.urgency === 'urgent_important' ? 'day' : 'week';
       db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, source_backlog_id, priority) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(planId, uid, type, item.title, new Date().toISOString().slice(0, 10), id, item.priority);
+        .run(planId, uid, type, item.title, cnDay(), id, item.priority);
       const steps = Array.isArray(payload.decomposition) ? payload.decomposition : [];
       const stmt = db.prepare('INSERT INTO tasks (id, plan_id, user_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
       steps.forEach((s, i) => {
@@ -1442,6 +1453,7 @@ const ACTION_RULES = [
   [/^\/api\/tasks\/[^/]+\/reason$/, '填写未执行原因'],
   [/^\/api\/backlog$/, '新增预备计划'],
   [/^\/api\/backlog\/[^/]+\/analyze$/, '分析预备计划'],
+  [/^\/api\/backlog\/[^/]+\/delete-analysis$/, '删除预备计划分析'],
   [/^\/api\/backlog\/[^/]+\/promote$/, '预备计划转计划'],
   [/^\/api\/backlog\/[^/]+\/to-task$/, '预备计划转任务'],
   [/^\/api\/backlog\/[^/]+\/drop$/, '放弃预备计划'],

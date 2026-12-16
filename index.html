@@ -10,7 +10,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=16" />
+  <link rel="stylesheet" href="/styles.css?v=17" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -170,9 +170,16 @@
       <form id="planForm" class="create-form" hidden>
         <div class="form-grid">
           <label class="field"><span>类型</span><select id="planType"><option value="day">每日计划</option><option value="week">每周计划</option><option value="month">每月计划</option></select></label>
-          <label class="field"><span>日期</span><input id="planDate" type="date" /></label>
-          <label class="field field-full"><span>计划名称</span><input id="planTitle" placeholder="例如：今天的三件事" required /></label>
           <label class="field"><span>优先级</span><select id="planPriority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
+          <label class="field field-full"><span>计划名称</span><input id="planTitle" placeholder="例如：今天的三件事" required /></label>
+          <div class="field field-full">
+            <span>时间 - 截止时间</span>
+            <div class="range-row">
+              <input id="planStart" type="datetime-local" aria-label="开始时间" />
+              <span class="range-sep">至</span>
+              <input id="planEnd" type="datetime-local" aria-label="截止时间" />
+            </div>
+          </div>
         </div>
         <div class="form-actions"><button type="submit" class="primary">保存计划</button><button type="button" class="ghost" data-close-form="planForm">取消</button></div>
       </form>
@@ -233,21 +240,34 @@
       </div>
     </section>
 
-    <!-- 预备计划池 -->
+    <!-- 预备计划池：收集 → 分析 → 决定去向（独立任务 / 正式计划） -->
     <section class="panel" id="backlogSection">
       <div class="panel-head">
-        <div class="panel-heading"><i class="panel-bar"></i><div><h2>预备计划池</h2><span class="panel-caption">先收集，再判断，后执行</span></div><span id="aiEngine" class="status-chip">检测中…</span></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>预备计划池</h2><span class="panel-caption">先收集，再分析，最后决定怎么做</span></div><span id="aiEngine" class="status-chip">检测中…</span></div>
       </div>
       <p id="aiNotice" class="muted left note">正在检测分析引擎…</p>
       <form id="backlogForm" class="backlog-form">
-        <input id="backlogTitle" placeholder="想完成的事，例如：做一个数据分析看板" required />
-        <select id="backlogUrgency"><option value="urgent_important">紧急且重要</option><option value="urgent_not_important">紧急不重要</option><option value="not_urgent_important" selected>重要不紧急</option><option value="not_urgent_not_important">不紧急不重要</option></select>
-        <select id="backlogPriority"><option value="normal">普通优先级</option><option value="high">高优先级</option><option value="low">低优先级</option></select>
-        <input id="backlogNotes" placeholder="补充背景 / 约束（可选）" />
-        <input id="backlogOutcome" placeholder="期望的完成标准（可选）" />
-        <button type="submit" class="primary">加入预备池</button>
+        <div class="pool-form-main">
+          <input id="backlogTitle" placeholder="想完成的事，例如：做一个数据分析看板" required />
+          <select id="backlogUrgency" aria-label="紧急重要程度"><option value="urgent_important">紧急且重要</option><option value="urgent_not_important">紧急不重要</option><option value="not_urgent_important" selected>重要不紧急</option><option value="not_urgent_not_important">不紧急不重要</option></select>
+          <select id="backlogPriority" aria-label="优先级"><option value="normal">普通优先级</option><option value="high">高优先级</option><option value="low">低优先级</option></select>
+          <button type="submit" class="primary">加入预备池</button>
+        </div>
+        <div class="pool-form-extra">
+          <input id="backlogNotes" placeholder="背景 / 约束（可选）" aria-label="背景与约束" />
+          <input id="backlogOutcome" placeholder="完成标准（可选）" aria-label="期望的完成标准" />
+        </div>
       </form>
-      <div id="backlogList" class="cards"></div>
+      <div class="pool-toolbar">
+        <div id="backlogStats" class="pool-stats"></div>
+        <div class="head-tools" id="poolFilters">
+          <button type="button" data-pool-filter="all" class="btn-ghost small active">全部</button>
+          <button type="button" data-pool-filter="idea" class="btn-ghost small">待分析</button>
+          <button type="button" data-pool-filter="analyzed" class="btn-ghost small">已分析</button>
+          <button type="button" data-pool-filter="promoted" class="btn-ghost small">已转正</button>
+        </div>
+      </div>
+      <div id="backlogList" class="pool-list"></div>
     </section>
 
     <!-- 规划建议 -->
@@ -325,6 +345,6 @@
 
   </main>
 
-  <script src="/app.js?v=16"></script>
+  <script src="/app.js?v=17"></script>
 </body>
 </html>

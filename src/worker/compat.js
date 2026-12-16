@@ -55,6 +55,7 @@ export const DB_TABLES = [
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
 export const D1_ENSURE_COLUMNS = [
 	['plans', 'sort_order', 'INTEGER NOT NULL DEFAULT 0'],
+	['plans', 'start_at', 'TEXT'],
 	['tasks', 'user_id', 'TEXT'],
 	['sessions', 'last_seen_at', 'TEXT']
 ];
@@ -303,7 +304,7 @@ CREATE TABLE IF NOT EXISTS ai_analyses (
 CREATE TABLE IF NOT EXISTS plans (
   id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
   type TEXT NOT NULL CHECK (type IN ('day', 'week', 'month')), title TEXT NOT NULL,
-  target_date TEXT NOT NULL, parent_id TEXT REFERENCES plans(id),
+  target_date TEXT NOT NULL, start_at TEXT, parent_id TEXT REFERENCES plans(id),
   source_backlog_id TEXT REFERENCES backlog_items(id), priority TEXT NOT NULL DEFAULT 'normal',
   sort_order INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT (datetime('now'))
