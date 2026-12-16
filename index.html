@@ -31,12 +31,13 @@
   <script>
   (function () {
     window.__PT_BOOT_OK__ = false;
-    function fail() {
+    function fail(soft) {
       var b = document.getElementById('bootScreen');
       if (!b || b.hidden || window.__PT_BOOT_OK__) return;
       b.innerHTML = '<div class="boot-inner"><span class="boot-mark">序</span><div class="boot-name">明序</div>'
-        + '<p class="boot-err">页面资源加载失败，通常是网络或代理暂时不可用。</p>'
-        + '<p class="boot-hint">请检查网络后重试；若反复出现，可清除站点缓存。</p>'
+        + (soft
+          ? '<p class="boot-err">还在整理你的计划，首次打开会稍慢一些。</p><p class="boot-hint">请稍候；若长时间没有变化，可点下方重试。</p>'
+          : '<p class="boot-err">页面资源加载失败，通常是网络或代理暂时不可用。</p><p class="boot-hint">请检查网络后重试；若反复出现，可清除站点缓存。</p>')
         + '<div class="boot-btns"><button type="button" id="bootRetry">重新加载</button>'
         + '<button type="button" id="bootClean">清除缓存并重试</button></div></div>';
       document.getElementById('bootRetry').onclick = function () { location.reload(); };
@@ -52,9 +53,10 @@
     }
     window.addEventListener('error', function (e) {
       var t = e && e.target;
-      if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) setTimeout(fail, 1500);
+      if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) setTimeout(function () { fail(false); }, 1500);
     }, true);
-    setTimeout(fail, 8000);
+    // 冷启动要建表 / 补列 / 双向回补，给到 20 秒；超时只是温和提示，不伪装成资源失败
+    setTimeout(function () { fail(true); }, 20000);
   })();
   </script>
 

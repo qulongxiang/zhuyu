@@ -30,12 +30,15 @@ let lastUid = null;
 let d1Ready = null;
 let lastResyncAt = 0;
 const RESYNC_INTERVAL_MS = 5 * 60 * 1000;
+const RESYNC_BATCH = 200;
 const d1 = () => env.DB || null;
 
 // 双向幂等回补：D1 与 DO 互为冗余，任一侧重建/丢行都能从另一侧补齐。
 // 只用 INSERT OR IGNORE，绝不覆盖任何一侧已有行 —— 这是「旧数据保留」的硬保证。
+// 性能要点：D1 与 DO 分属不同绑定，逐行 await 会产生上千次跨绑定往返，
+// 冷启动可能拖到几十秒；因此 D1→DO 每表只查一次、DO→D1 按批 batch 提交。
 async function resyncBothWays(conn) {
-  // D1 → DO：补 DO 缺的行
+  // D1 → DO：每表一次查询，本地同步 INSERT OR IGNORE（不产生镜像写）
   for (const t of DB_TABLES) {
     try {
       const r = await conn.prepare(`SELECT * FROM ${t}`).all();
@@ -46,13 +49,17 @@ async function resyncBothWays(conn) {
     } catch (e) { console.error('[D1→DO 回补]', t, String(e)); }
   }
   db.clearWrites(); // 回补语句本身不重复镜像
-  // DO → D1：补 D1 缺的行
+  // DO → D1：补 D1 缺的行，按 200 条一组批量提交
   for (const t of DB_TABLES) {
-    for (const row of db.prepare(`SELECT * FROM ${t}`).all()) {
-      const u = insertIgnoreSql(t, row);
-      try { await conn.prepare(u.query).bind(...u.args).run(); }
-      catch (e) { console.error('[DO→D1 回补]', t, String(e)); }
-    }
+    try {
+      const stmts = db.prepare(`SELECT * FROM ${t}`).all().map((row) => {
+        const u = insertIgnoreSql(t, row);
+        return conn.prepare(u.query).bind(...u.args);
+      });
+      for (let i = 0; i < stmts.length; i += RESYNC_BATCH) {
+        await conn.batch(stmts.slice(i, i + RESYNC_BATCH));
+      }
+    } catch (e) { console.error('[DO→D1 回补]', t, String(e)); }
   }
   lastResyncAt = Date.now();
 }

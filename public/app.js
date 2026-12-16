@@ -69,11 +69,11 @@ function showMask(text = '处理中…') {
 }
 function hideMask() { maskCount = Math.max(0, maskCount - 1); if (!maskCount) { const m = $('globalMask'); if (m) m.hidden = true; } }
 // 统一请求：超时保护 + 401 自动回到登录态，避免请求挂起时界面"卡住没反应"
-async function api(path, method = 'GET', body) {
+async function api(path, method = 'GET', body, timeoutMs = 15000) {
   apiPending++;
   if (method !== 'GET') showMask('处理中…');
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 15000);
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   let res;
   try {
     try {
@@ -1324,7 +1324,9 @@ async function enterApp() {
 // 启动：先显示品牌启动态，确认会话后再切到对应界面，已登录刷新不会闪出登录页
 (async () => {
   try {
-    const s = await api('/api/auth/state');
+    // 首次冷启动可能要完成 D1 建表 / 补列 / 双向回补，给会话探测更长的等待窗口，
+    // 避免边缘实例刚起来时把正常的启动误判成「请求超时」。
+    const s = await api('/api/auth/state', 'GET', null, 30000);
     if (!s.authenticated || s.locked) { showAuth(); return; }
     state.account = { ...s };
     await enterApp();
