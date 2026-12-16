@@ -49,14 +49,20 @@ export class SqlDb {
 export const DB_TABLES = [
 	'kv', 'accounts', 'users', 'sessions', 'user_profiles', 'feature_requests',
 	'backlog_items', 'ai_analyses', 'plans', 'tasks', 'task_steps',
-	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs', 'password_reset_requests'
+	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs', 'password_reset_requests',
+	'task_checkins', 'weekly_reports'
 ];
 
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
 export const D1_ENSURE_COLUMNS = [
 	['plans', 'sort_order', 'INTEGER NOT NULL DEFAULT 0'],
 	['plans', 'start_at', 'TEXT'],
+	['plans', 'color', "TEXT NOT NULL DEFAULT 'teal'"],
+	['plans', 'goal_total', 'INTEGER NOT NULL DEFAULT 0'],
+	['plans', 'goal_unit', 'TEXT'],
+	['plans', 'completed_at', 'TEXT'],
 	['tasks', 'user_id', 'TEXT'],
+	['tasks', 'color', "TEXT NOT NULL DEFAULT 'teal'"],
 	['sessions', 'last_seen_at', 'TEXT']
 ];
 
@@ -65,6 +71,15 @@ export function upsertSql(table, row) {
 	const cols = Object.keys(row);
 	return {
 		query: `INSERT OR REPLACE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+		args: cols.map((c) => (row[c] === undefined ? null : row[c]))
+	};
+}
+
+// 双向回补专用：只补对方缺少的行，绝不覆盖任何一侧已有行（旧数据保留的硬保证）。
+export function insertIgnoreSql(table, row) {
+	const cols = Object.keys(row);
+	return {
+		query: `INSERT OR IGNORE INTO ${table} (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
 		args: cols.map((c) => (row[c] === undefined ? null : row[c]))
 	};
 }
@@ -307,6 +322,8 @@ CREATE TABLE IF NOT EXISTS plans (
   target_date TEXT NOT NULL, start_at TEXT, parent_id TEXT REFERENCES plans(id),
   source_backlog_id TEXT REFERENCES backlog_items(id), priority TEXT NOT NULL DEFAULT 'normal',
   sort_order INTEGER NOT NULL DEFAULT 0,
+  color TEXT NOT NULL DEFAULT 'teal', goal_total INTEGER NOT NULL DEFAULT 0, goal_unit TEXT,
+  completed_at TEXT,
   status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS tasks (
@@ -317,7 +334,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL DEFAULT 'todo', actual_focus_sec INTEGER NOT NULL DEFAULT 0,
   run_started_at TEXT, run_active_since TEXT, paused_sec INTEGER NOT NULL DEFAULT 0,
   pause_count INTEGER NOT NULL DEFAULT 0, delay_count INTEGER NOT NULL DEFAULT 0,
-  sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), completed_at TEXT
+  sort_order INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), completed_at TEXT,
+  color TEXT NOT NULL DEFAULT 'teal'
 );
 -- 任务多步拆解：默认只填第一步，展开后可添加更多步骤。
 CREATE TABLE IF NOT EXISTS task_steps (
@@ -362,6 +380,21 @@ CREATE INDEX IF NOT EXISTS idx_reset_req_status ON password_reset_requests(statu
 CREATE INDEX IF NOT EXISTS idx_event_logs_user ON event_logs(user_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_event_logs_cat ON event_logs(category, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_plan ON tasks(plan_id, status);
+-- 闭环目标打卡流水：一天可记录多次，支持补记最近 6 天；day 是真实发生日期（北京时间），
+-- 补记带 is_makeup 标记，并按真实日期参与连续天数与完成日推算。
+CREATE TABLE IF NOT EXISTS task_checkins (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, task_id TEXT NOT NULL,
+  day TEXT NOT NULL, minutes INTEGER NOT NULL DEFAULT 0,
+  is_makeup INTEGER NOT NULL DEFAULT 0, note TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_checkins_user_day ON task_checkins(user_id, day);
+-- 周报四栏：按周一日期存，一人一周一条，可查看与回写历史周。
+CREATE TABLE IF NOT EXISTS weekly_reports (
+  user_id TEXT NOT NULL, week_start TEXT NOT NULL,
+  keep_text TEXT, problem_text TEXT, try_text TEXT, next_text TEXT,
+  updated_at TEXT, PRIMARY KEY (user_id, week_start)
+);
 CREATE INDEX IF NOT EXISTS idx_tasks_scheduled ON tasks(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_reminders_trigger ON reminders(trigger_at, status);
 CREATE INDEX IF NOT EXISTS idx_logs_task ON logs(task_id, occurred_at);
