@@ -1,8 +1,11 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <!-- 【模块：页面骨架】启动态 / 认证三视图（登录·注册·忘记密码）+ 应用主界面。
-     主界面按「今日概览 → 提醒 → 计划 → 任务 → 执行台 → 预备池 → 建议 → 用户管理 → 改进 → 安全 → 日志」排列。
-     个人中心为主界面内的一节，不使用灰色遮罩弹窗；日志与用户管理仅管理员可见。 -->
+     借鉴「学习目标管理台」的信息架构：首屏「今天要处理」置顶 + 目标进度看板 + 近 7 天打卡矩阵，
+     主界面用编号规则线分成「核心工作区（今日概览 → 提醒 → 计划 / 任务 → 执行台）」与
+     「辅助与管理（预备池 → 建议 → 用户管理 → 日志 → 改进 → 安全）」两组，重点明确、信息收敛。
+     个人中心为主界面内的一节，不使用灰色遮罩弹窗；日志与用户管理仅管理员可见。
+     图标一律内联 SVG，字体走系统栈，零外部依赖。 -->
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -10,7 +13,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=17" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -96,22 +99,43 @@
   </header>
 
   <main id="appMain" hidden>
-    <!-- 今日概览：焦点条 + 四项指标 -->
+    <!-- 核心工作区：今天要处理 → 提醒 → 计划 / 任务 → 执行台，四组功能先行 -->
+    <div class="section-divider core" id="coreDivider"><span class="section-index">Ⅰ</span><span class="section-label">核心工作区</span><span class="section-rule"></span><span class="section-note">打开就看见该做的事</span></div>
+
+    <!-- 今日概览：借鉴学习目标管理台 —— ① 今天要处理置顶 ② 目标进度看板 ③ 近 7 天打卡矩阵 -->
     <section class="overview" id="overviewSection">
       <div class="overview-head">
         <div><h2>今日概览</h2><span id="overviewGreeting" hidden></span></div>
         <span id="overviewDate" class="overview-date"></span>
       </div>
+
+      <!-- 今天要处理：逾期 / 今天 / 快到期自动聚合，逾期标红且不会凭空消失，每条一键去执行 -->
+      <div class="today-block">
+        <div class="today-head">
+          <span class="eyebrow">01 / 今天要处理</span>
+          <span id="todayCount" class="today-count">0 件待处理</span>
+          <span id="dueCountdown" class="due-chip">暂无临近截止</span>
+        </div>
+        <div id="todayList" class="today-list"></div>
+      </div>
+
+      <!-- 目标进度看板：大号等宽完成率 + 进度环 + 四项状态指标 -->
       <div class="focus-bar">
         <div class="focus-rate"><b id="focusRateBig">0%</b><span>今日完成率</span></div>
         <div class="focus-copy"><strong id="focusHeadline">先从最小的一步开始</strong><span id="focusSub">把今天要做的事排好顺序，剩下的交给节奏。</span></div>
         <div class="focus-ring" id="focusRing" aria-hidden="true"><span id="focusRingText">0%</span></div>
       </div>
       <div class="stat-grid">
-        <div class="stat"><span class="stat-ico">◷</span><div><b id="statDoing">0</b><span>进行中</span></div></div>
-        <div class="stat"><span class="stat-ico">◫</span><div><b id="statTodo">0</b><span>待执行</span></div></div>
-        <div class="stat"><span class="stat-ico">✓</span><div><b id="statDone">0</b><span>已完成</span></div></div>
-        <div class="stat stat-accent"><span class="stat-ico">%</span><div><b id="statRate">0%</b><span>今日完成率</span></div></div>
+        <div class="stat"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.2 2"/></svg></span><div><b id="statDoing">0</b><span>进行中</span></div></div>
+        <div class="stat"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M8 9h8M8 13h8M8 17h5"/></svg></span><div><b id="statTodo">0</b><span>待执行</span></div></div>
+        <div class="stat"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.6L16 9"/></svg></span><div><b id="statDone">0</b><span>已完成</span></div></div>
+        <div class="stat stat-accent"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5M4 19h16"/><path d="m8 15 4-5 3 3 4-6"/></svg></span><div><b id="statRate">0%</b><span>今日完成率</span></div></div>
+      </div>
+
+      <!-- 近 7 天打卡矩阵：内联 SVG 手写，按每天完成任务数着色，兼看连续天数 -->
+      <div class="week-block">
+        <div class="week-head"><span class="eyebrow">02 / 近 7 天完成情况</span><span id="weekStreak" class="week-streak">连续 0 天</span></div>
+        <div id="weekStrip" class="week-strip"></div>
       </div>
     </section>
 
@@ -240,6 +264,9 @@
       </div>
     </section>
 
+    <!-- 辅助与管理：核心四组之外的能力，收纳在同一分区，不占用首屏注意力 -->
+    <div class="section-divider" id="moreDivider"><span class="section-index">Ⅱ</span><span class="section-label">辅助与管理</span><span class="section-rule"></span><span class="section-note">预备 · 建议 · 账号 · 记录 · 备份</span></div>
+
     <!-- 预备计划池：收集 → 分析 → 决定去向（独立任务 / 正式计划） -->
     <section class="panel" id="backlogSection">
       <div class="panel-head">
@@ -326,7 +353,7 @@
         <div class="form-actions"><button type="submit" id="reqSubmit" class="primary">提交建议</button><button type="button" id="cancelEditReq" class="ghost" hidden>取消编辑</button></div>
       </form>
       <div class="table-wrap"><table class="data-table request-table">
-        <colgroup><col style="width:5%" /><col style="width:11%" /><col style="width:38%" /><col style="width:19%" /><col style="width:10%" /><col style="width:17%" /></colgroup>
+        <colgroup><col class="c-5p" /><col class="c-11p" /><col class="c-38p" /><col class="c-19p" /><col class="c-10p" /><col class="c-17p" /></colgroup>
         <thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody>
       </table></div>
     </section>
@@ -345,6 +372,6 @@
 
   </main>
 
-  <script src="/app.js?v=17"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

@@ -1,5 +1,8 @@
 // 【模块：前端主逻辑】启动态 / 认证三视图（登录·注册·忘记密码）、个人中心内嵌视图、
-// 计划与任务排序/移动/多步、执行台计时、提醒、预备池转正、用户管理、功能改进、日志、备份。
+// 今天要处理置顶区 / 目标进度看板 / 近 7 天打卡矩阵、计划与任务排序移动多步、执行台计时、
+// 提醒、预备池转正、用户管理、功能改进、日志、备份。
+// 架构遵循单向调用链：数据层（api/bootstrap）→ 计算层（todayBuckets 等）→ 渲染层，
+// 所有渲染函数互不调用，统一由 load() 按固定顺序调度，避免循环递归。
 // 所有数据经同源 /api/* 读取；能力探测让同一套前端也能运行在精简版本地服务上。
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -170,6 +173,115 @@ function bindLongToggles(root) {
   });
 }
 
+// ---------- 计算层：今天要处理 / 截止倒计时 / 近 7 天打卡 ----------
+// 无时区的 datetime-local 按浏览器本地时间解析；带 Z 或 ±HH:MM 的按绝对时刻解析。
+function parseLocalIso(v) {
+  const s = String(v ?? '').trim();
+  if (!s) return null;
+  const norm = s.includes(' ') ? s.replace(' ', 'T') : s;
+  const ms = Date.parse(norm);
+  return Number.isFinite(ms) ? ms : null;
+}
+function dayStartMs(offset = 0) {
+  const d = new Date(); d.setHours(0, 0, 0, 0);
+  return d.getTime() + offset * 86400000;
+}
+// 按日历日算差值：昨天 = -1、今天 = 0、后天 = 2，避免按 24 小时向上取整把逾期算成今天
+function calendarDayDiff(ms) {
+  const d = new Date(ms); d.setHours(0, 0, 0, 0);
+  return Math.round((d.getTime() - dayStartMs(0)) / 86400000);
+}
+// 逾期的不丢弃、自动顺延到今天；今天 / 未来 3 天内 / 未设时间分层聚合。
+function todayBuckets() {
+  const start = dayStartMs(0), todayEnd = dayStartMs(1), soonEnd = dayStartMs(4);
+  const overdue = [], today = [], soon = [], anytime = [];
+  for (const t of allTasks()) {
+    if (['voided', 'done', 'skipped'].includes(t.status)) continue;
+    const due = parseLocalIso(t.adjusted_due_at || t.due_at || t.scheduled_at);
+    if (due == null) { anytime.push({ t, kind: 'anytime', due: null }); continue; }
+    if (due < start) overdue.push({ t, kind: 'overdue', due });
+    else if (due < todayEnd) today.push({ t, kind: 'today', due });
+    else if (due < soonEnd) soon.push({ t, kind: 'soon', due });
+  }
+  const byDue = (a, b) => (a.due ?? Infinity) - (b.due ?? Infinity);
+  return { overdue: overdue.sort(byDue), today: today.sort(byDue), soon: soon.sort(byDue), anytime };
+}
+
+// ---------- 渲染：首屏「今天要处理」行动区（借鉴学习目标管理台） ----------
+const TODAY_KIND = { overdue: '逾期', today: '今天', soon: '临近', anytime: '随时' };
+function renderToday() {
+  const { overdue, today, soon, anytime } = todayBuckets();
+  const rows = [...overdue, ...today, ...soon, ...anytime.slice(0, 3)];
+  const count = $('todayCount');
+  count.textContent = `${rows.length} 件待处理${overdue.length ? ` · ${overdue.length} 件逾期` : ''}`;
+  count.classList.toggle('has-overdue', overdue.length > 0);
+  $('todayList').innerHTML = rows.length ? rows.map(({ t, kind, due }, i) => {
+    const plan = planOf(t.plan_id);
+    const when = due ? `${kind === 'overdue' ? '截止' : '计划'} ${fmtTime(new Date(due).toISOString())}` : '未设完成时间';
+    const dday = due == null ? null : calendarDayDiff(due);
+    const ddayText = dday == null ? '' : dday < 0 ? `逾期 ${-dday} 天` : dday === 0 ? '今天截止' : `还有 ${dday} 天`;
+    return `<div class="today-row ${kind}">
+      <span class="today-no">${String(i + 1).padStart(2, '0')}</span>
+      <div class="today-main">
+        <div class="today-title">${priorityTag(t.priority)}<span>${esc(t.title)}</span></div>
+        <div class="today-meta"><span>${TODAY_KIND[kind]}</span><span>${esc(when)}</span><span>${plan ? esc(plan.title) : '独立任务'}</span>${t.first_step ? `<span>第一步：${esc(t.first_step)}</span>` : ''}</div>
+      </div>
+      ${ddayText ? `<span class="today-dday">${esc(ddayText)}</span>` : ''}
+      <button type="button" class="today-go" data-today-go="${esc(t.id)}">去执行</button>
+    </div>`;
+  }).join('') : '<div class="today-empty">今天没有待处理的事。可以先去「计划」里定一件小事，或者给自己留一点休息。</div>';
+  // 一键处理：选中该任务并滚到执行台，不做隐式写操作，避免误触改变数据
+  $('todayList').querySelectorAll('button[data-today-go]').forEach((btn) => {
+    btn.onclick = () => {
+      currentTaskId = btn.dataset.todayGo;
+      $('activeTask').value = currentTaskId;
+      renderExecution();
+      $('execSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      $('execSection').classList.add('exec-flash');
+      setTimeout(() => $('execSection').classList.remove('exec-flash'), 1200);
+    };
+  });
+}
+
+// 最近一个未完成计划的截止倒计时（D-day），只做展示不改数据
+function renderDueCountdown() {
+  const chip = $('dueCountdown');
+  const list = (state.plans || []).filter((p) => p.status !== 'voided')
+    .map((p) => ({ p, ms: parseLocalIso(p.target_date) })).filter((x) => x.ms != null)
+    .sort((a, b) => a.ms - b.ms);
+  if (!list.length) { chip.textContent = '暂无临近截止'; chip.className = 'due-chip'; return; }
+  const { p, ms } = list[0];
+  const days = calendarDayDiff(ms);
+  chip.textContent = days < 0 ? `「${p.title}」已逾期 ${-days} 天` : days === 0 ? `「${p.title}」今天截止` : `「${p.title}」还有 ${days} 天`;
+  chip.className = 'due-chip' + (days < 0 ? ' late' : days <= 1 ? ' near' : '');
+}
+
+// 近 7 天完成矩阵：内联 SVG 手写，按每日完成任务数分 4 级着色，兼看连续天数
+function renderWeekStrip() {
+  const counts = new Array(7).fill(0);
+  const start = dayStartMs(0);
+  for (const t of allTasks()) {
+    if (t.status !== 'done' || !t.completed_at) continue;
+    const ms = parseLocalIso(t.completed_at);
+    if (ms == null) continue;
+    const idx = Math.floor((ms - start) / 86400000) + 6;
+    if (idx >= 0 && idx < 7) counts[idx]++;
+  }
+  const max = Math.max(1, ...counts);
+  let streak = 0;
+  for (let i = 6; i >= 0; i--) { if (counts[i] > 0) streak++; else break; }
+  $('weekStreak').textContent = streak ? `连续 ${streak} 天有完成` : '还没有连续记录';
+  const labels = ['日', '一', '二', '三', '四', '五', '六'];
+  const cells = counts.map((n, i) => {
+    const d = new Date(start - (6 - i) * 86400000);
+    const level = n === 0 ? 0 : Math.min(4, Math.ceil(n / max * 4));
+    return `<g><rect x="${i * 46 + 4}" y="4" width="38" height="38" rx="7" class="wk-cell lv-${level}"></rect>
+      <text x="${i * 46 + 23}" y="29" text-anchor="middle" class="wk-num">${n || ''}</text>
+      <text x="${i * 46 + 23}" y="58" text-anchor="middle" class="wk-day">周${labels[d.getDay()]}</text></g>`;
+  }).join('');
+  $('weekStrip').innerHTML = `<svg viewBox="0 0 322 64" role="img" aria-label="近 7 天完成任务数">${cells}</svg>`;
+}
+
 // ---------- 渲染 ----------
 function renderOverview() {
   const all = allTasks().filter((t) => t.status !== 'voided');
@@ -182,7 +294,8 @@ function renderOverview() {
   $('statDone').textContent = done;
   $('statRate').textContent = rate + '%';
   $('focusRateBig').textContent = rate + '%';
-  $('focusRing').style.setProperty('--p', rate);
+  // 用 data 属性 + CSS 分档变量驱动，避免写内联 style 触发 CSP style-src 'self' 告警
+  $('focusRing').dataset.p = String(Math.min(100, Math.round(rate / 5) * 5));
   $('focusRingText').textContent = rate + '%';
   $('focusHeadline').textContent = doing ? '正在执行中，保持节奏' : todo ? '今天还有任务等着你' : done ? '今天的任务都完成了' : '先从最小的一步开始';
   $('focusSub').textContent = doing ? '先专注眼前的这一步，其他的事按顺序来。'
@@ -307,7 +420,7 @@ function renderExecution() {
   const used = focusSec(t), total = t.estimate_minutes * 60, remain = total - used;
   $('timer').textContent = remain >= 0 ? fmtDur(remain) : `+${fmtDur(-remain)}`;
   $('timerLabel').textContent = t.status === 'done' ? '已完成' : t.run_active_since ? '剩余专注时间' : t.status === 'doing' ? '已暂停 · 计时冻结' : '尚未开始';
-  $('progressBar').style.width = Math.min(100, used / total * 100) + '%';
+  $('progressBar').dataset.w = String(Math.min(100, Math.max(0, Math.round(used / total * 100 / 5) * 5)));
   $('runState').textContent = `已专注 ${fmtDur(used)} · 暂停 ${t.pause_count || 0} 次 · 延期 ${t.delay_count || 0} 次`;
   const rows = [
     ['原计划时长', `${fmtDur(total)}（${t.estimate_minutes} 分钟）`],
@@ -420,16 +533,29 @@ async function loadReminders() {
 function renderHeaderNav() {
   const nav = $('headerNav');
   nav.innerHTML = '';
+  // 与「核心工作区 / 辅助与管理」两段分区一致，导航按组收敛，重点落在首屏四组功能
+  const group = (label) => {
+    const s = document.createElement('span');
+    s.className = 'nav-group'; s.textContent = label; nav.appendChild(s);
+  };
   const add = (text, target) => {
     const b = document.createElement('button');
     b.textContent = text;
     b.onclick = () => { target.hidden = false; target.scrollIntoView({ behavior: 'smooth', block: 'start' }); };
     nav.appendChild(b);
   };
-  // 与页面模块顺序一致：用户管理 → 日志 → 功能改进
+  group('核心');
+  add('今日概览', $('overviewSection'));
+  add('提醒', $('reminderSection'));
+  add('计划与任务', $('planSection'));
+  add('执行台', $('execSection'));
+  group('辅助');
+  add('预备池', $('backlogSection'));
+  add('建议', $('suggestionSection'));
   if (caps.admin) add('用户管理', $('adminSection'));
   if (caps.logs) add('日志', $('logSection'));
   if (caps.requests) add('功能改进', $('requestSection'));
+  add('数据安全', $('securitySection'));
 }
 
 async function loadUsers() {
@@ -505,7 +631,10 @@ async function loadResetRequests() {
       b.onclick = () => {
         $('userTable').scrollIntoView({ behavior: 'smooth', block: 'center' });
         const row = [...$('userTable').querySelectorAll('button[data-reset]')].find((x) => x.dataset.reset === b.dataset.gotoUser);
-        if (row) { row.focus(); row.style.outline = '2px solid var(--accent)'; }
+        if (row) {
+          row.focus(); row.classList.add('focus-flash');
+          setTimeout(() => row.classList.remove('focus-flash'), 1200);
+        }
       };
     });
   } catch (e) { $('resetReqHint').textContent = '请求列表加载失败，点击重试'; $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
@@ -564,8 +693,10 @@ async function loadRequests() {
 async function load() {
   try {
     state = { ...state, ...(await api('/api/bootstrap')) };
-    renderOverview(); renderPlans(); renderTaskSelect(); renderTaskList();
-    renderBacklog(); renderSuggestions(); renderExecution();
+    // 统一刷新入口：所有渲染函数互不调用，按固定顺序读取最新 state 后各自渲染（单向调用链）
+    renderOverview(); renderDueCountdown(); renderWeekStrip();
+    renderPlans(); renderTaskSelect(); renderTaskList();
+    renderToday(); renderBacklog(); renderSuggestions(); renderExecution();
   } catch (e) { alert(e.message); }
 }
 
@@ -938,7 +1069,8 @@ async function loadAiStatus() {
 }
 function revealSections() {
   const list = [...document.querySelectorAll('main > section')].filter((el) => !el.hidden);
-  list.forEach((el, i) => { el.classList.add('reveal'); el.style.setProperty('--delay', `${Math.min(i, 5) * 80}ms`); });
+  // 入场错峰用预置档位 class，不写内联 style（CSP style-src 'self'）
+  list.forEach((el, i) => el.classList.add('reveal', `rd${Math.min(i, 5)}`));
   requestAnimationFrame(() => list.forEach((el) => el.classList.add('in')));
 }
 async function enterApp() {

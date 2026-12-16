@@ -170,7 +170,7 @@ button.is-busy::after {
 .brand-mark { display: grid; place-items: center; width: 38px; height: 38px; background: var(--accent); color: #fff; border-radius: 10px; font-family: var(--font-display); font-size: 19px; }
 .brand-text h1 { font-family: var(--font-display); font-size: 21px; letter-spacing: .08em; }
 .brand-text p { font-size: var(--t-1); color: var(--muted); }
-.header-nav { display: flex; gap: 6px; flex: 1; }
+.header-nav { display: flex; gap: 6px; flex: 1; flex-wrap: wrap; align-items: center; }
 .header-nav button { min-height: 38px; padding: 5px 13px; border: 1px solid transparent; background: transparent; border-radius: var(--r-sm); font-size: var(--t-2); color: var(--muted); }
 .header-nav button:hover { border-color: var(--line-strong); color: var(--accent); background: var(--surface-3); }
 .header-right { display: flex; align-items: center; gap: 12px; }
@@ -181,8 +181,22 @@ button.is-busy::after {
 /* ---------- 主布局 ---------- */
 main { display: grid; grid-template-columns: repeat(12, 1fr); gap: 24px; max-width: 1360px; margin: 0 auto; padding: 32px 28px 88px; }
 main > section { grid-column: 1 / -1; min-width: 0; }
+
+/* 编辑式分区标题：编号 + 大字距标签 + 发丝规则线，把 11 个模块收成两组，重点明确 */
+main > .section-divider { grid-column: 1 / -1; display: flex; align-items: center; gap: 14px; margin: 8px 0 -10px; min-width: 0; }
+.section-divider.core { margin-top: 0; }
+.section-index { font-family: var(--font-display); font-size: 22px; color: var(--accent); line-height: 1; flex: none; }
+.section-label { font-family: var(--font-display); font-size: var(--t-3); font-weight: 700; letter-spacing: .22em; color: var(--ink); white-space: nowrap; }
+.section-rule { flex: 1; height: 1px; background: var(--line-strong); min-width: 20px; }
+.section-note { font-size: var(--t-1); color: var(--muted); letter-spacing: .06em; white-space: nowrap; }
+#moreDivider { margin-top: 14px; border-top: 1px dashed var(--line-strong); padding-top: 22px; }
+.nav-group { align-self: center; font-size: var(--t-1); color: var(--muted); letter-spacing: .16em; padding: 0 4px; white-space: nowrap; }
+.nav-group::after { content: '·'; margin-left: 6px; color: var(--line-strong); }
 @media (min-width: 1080px) { #planSection, #taskSection { grid-column: span 6; } }
 .overview, .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--sh-1); padding: var(--sp-4); transition: box-shadow var(--dur-base) var(--ease), transform var(--dur-base) var(--ease); }
+/* 从「今天要处理」一键过来时，执行台短暂亮一下，明确告诉用户落点在哪 */
+.exec-flash { animation: exec-flash 1.1s var(--ease); }
+@keyframes exec-flash { 0%, 100% { box-shadow: var(--sh-1); } 35% { box-shadow: 0 0 0 3px rgba(11, 114, 96, .26), var(--sh-2); } }
 .panel:hover { box-shadow: var(--sh-2); }
 .overview { border-left: 3px solid var(--accent); }
 .overview-head, .panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; }
@@ -209,6 +223,47 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 .collapse-toggle.has-notify .collapse-label { color: var(--danger); }
 .collapse-panel { padding: 0 14px 14px; border-top: 1px solid var(--line); }
 
+/* ---------- 今天要处理：编辑式规则线列表，刻意不用统一圆角卡片，与下方看板形成层次 ---------- */
+.today-block { margin-top: var(--sp-4); }
+.today-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--line-strong); }
+.eyebrow { font-family: var(--font-mono); font-size: var(--t-1); font-weight: 700; letter-spacing: .18em; color: var(--accent); text-transform: uppercase; }
+.today-count { font-size: var(--t-2); color: var(--muted); font-variant-numeric: tabular-nums; }
+.today-count.has-overdue { color: var(--danger); font-weight: 700; }
+.due-chip { margin-left: auto; padding: 4px 12px; border-radius: var(--r-pill); font-size: var(--t-1); font-weight: 600; background: var(--surface-3); color: var(--muted); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.due-chip.near { background: #fbf1dd; color: var(--warn); }
+.due-chip.late { background: #fbe9e6; color: var(--danger); }
+.today-list { display: grid; }
+.today-row { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto auto; align-items: center; gap: 14px; padding: 12px 6px 12px 10px; border-bottom: 1px solid var(--line); border-left: 2px solid transparent; transition: border-color var(--dur-fast) ease, background var(--dur-fast) ease; }
+.today-row:hover { background: var(--surface-2); border-left-color: var(--accent); }
+.today-row.overdue { border-left-color: var(--danger); }
+.today-row.overdue:hover { background: #fdf5f4; }
+.today-no { font-family: var(--font-mono); font-size: var(--t-4); font-weight: 700; color: var(--line-strong); font-variant-numeric: tabular-nums; letter-spacing: -.04em; }
+.today-row.overdue .today-no { color: var(--danger); }
+.today-main { min-width: 0; }
+.today-title { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; font-size: var(--t-4); font-weight: 700; line-height: 1.4; }
+.today-title span { min-width: 0; word-break: break-word; }
+.today-meta { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: var(--t-2); color: var(--muted); margin-top: 4px; }
+.today-meta > span:first-child { color: var(--accent); font-weight: 700; }
+.today-row.overdue .today-meta > span:first-child { color: var(--danger); }
+.today-dday { font-family: var(--font-mono); font-size: var(--t-1); font-weight: 700; color: var(--muted); background: var(--surface-3); border-radius: var(--r-pill); padding: 4px 10px; white-space: nowrap; }
+.today-row.overdue .today-dday { color: var(--danger); background: #fbe9e6; }
+.today-go { min-height: 44px; padding: 8px 16px; border: 1px solid var(--accent); border-radius: var(--r-sm); background: var(--surface); color: var(--accent); font-size: var(--t-2); font-weight: 700; white-space: nowrap; transition: background var(--dur-fast) ease, color var(--dur-fast) ease, transform var(--dur-fast) var(--ease); }
+.today-go:hover { background: var(--accent); color: #fff; transform: translateX(2px); }
+.today-empty { padding: 22px 10px; font-size: var(--t-2); color: var(--muted); text-align: center; border-bottom: 1px dashed var(--line); }
+
+/* 近 7 天打卡矩阵：内联 SVG 分级着色，数字用等宽 */
+.week-block { margin-top: var(--sp-4); padding-top: var(--sp-3); border-top: 1px dashed var(--line); }
+.week-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.week-streak { font-size: var(--t-2); color: var(--muted); font-variant-numeric: tabular-nums; }
+.week-strip { margin-top: 8px; }
+.week-strip svg { display: block; width: 100%; max-width: 322px; height: auto; }
+.wk-cell { fill: var(--surface-3); stroke: var(--line); stroke-width: 1; }
+.wk-cell.lv-1 { fill: #cfe9df; } .wk-cell.lv-2 { fill: #a4d6c4; }
+.wk-cell.lv-3 { fill: #5eb39a; } .wk-cell.lv-4 { fill: var(--accent); }
+.wk-num { font-family: var(--font-mono); font-size: 13px; font-weight: 700; fill: var(--ink); }
+.wk-cell.lv-3 + .wk-num, .wk-cell.lv-4 + .wk-num { fill: #fff; }
+.wk-day { font-size: 11px; fill: var(--muted); }
+
 /* 今日焦点条：记忆点 —— 大号等宽数字 + 进度环 */
 .focus-bar { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: var(--sp-4); margin-top: var(--sp-4); padding: 18px 22px; border-radius: var(--r-md); background: linear-gradient(105deg, var(--surface-3), #f6fbf9 70%); border: 1px solid var(--line); }
 .focus-rate { display: flex; flex-direction: column; border-right: 1px solid var(--line-strong); padding-right: var(--sp-4); min-width: 132px; }
@@ -221,9 +276,25 @@ main > section { grid-column: 1 / -1; min-width: 0; }
   background: conic-gradient(var(--accent) calc(var(--p) * 1%), var(--line) 0); position: relative; }
 .focus-ring::after { content: ""; position: absolute; inset: 8px; border-radius: 50%; background: var(--surface); }
 .focus-ring span { position: relative; z-index: 1; font-family: var(--font-mono); font-size: var(--t-2); font-weight: 700; color: var(--accent); }
+/* 进度环 / 进度条用 data 属性分档驱动（5% 一档），规避 CSP 对内联 style 的限制 */
+.focus-ring[data-p="0"]{--p:0}.focus-ring[data-p="5"]{--p:5}.focus-ring[data-p="10"]{--p:10}
+.focus-ring[data-p="15"]{--p:15}.focus-ring[data-p="20"]{--p:20}.focus-ring[data-p="25"]{--p:25}
+.focus-ring[data-p="30"]{--p:30}.focus-ring[data-p="35"]{--p:35}.focus-ring[data-p="40"]{--p:40}
+.focus-ring[data-p="45"]{--p:45}.focus-ring[data-p="50"]{--p:50}.focus-ring[data-p="55"]{--p:55}
+.focus-ring[data-p="60"]{--p:60}.focus-ring[data-p="65"]{--p:65}.focus-ring[data-p="70"]{--p:70}
+.focus-ring[data-p="75"]{--p:75}.focus-ring[data-p="80"]{--p:80}.focus-ring[data-p="85"]{--p:85}
+.focus-ring[data-p="90"]{--p:90}.focus-ring[data-p="95"]{--p:95}.focus-ring[data-p="100"]{--p:100}
+#progressBar[data-w="0"]{width:0%}#progressBar[data-w="5"]{width:5%}#progressBar[data-w="10"]{width:10%}
+#progressBar[data-w="15"]{width:15%}#progressBar[data-w="20"]{width:20%}#progressBar[data-w="25"]{width:25%}
+#progressBar[data-w="30"]{width:30%}#progressBar[data-w="35"]{width:35%}#progressBar[data-w="40"]{width:40%}
+#progressBar[data-w="45"]{width:45%}#progressBar[data-w="50"]{width:50%}#progressBar[data-w="55"]{width:55%}
+#progressBar[data-w="60"]{width:60%}#progressBar[data-w="65"]{width:65%}#progressBar[data-w="70"]{width:70%}
+#progressBar[data-w="75"]{width:75%}#progressBar[data-w="80"]{width:80%}#progressBar[data-w="85"]{width:85%}
+#progressBar[data-w="90"]{width:90%}#progressBar[data-w="95"]{width:95%}#progressBar[data-w="100"]{width:100%}
 .stat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-top: 14px; }
 .stat { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--surface-2); }
-.stat-ico { font-family: var(--font-mono); font-size: 20px; color: var(--accent); }
+.stat-ico { display: inline-flex; align-items: center; justify-content: center; width: 26px; flex: 0 0 26px; color: var(--accent); }
+.stat-ico svg { width: 22px; height: 22px; }
 .stat div { display: flex; flex-direction: column; }
 .stat b { font-family: var(--font-mono); font-size: var(--t-5); line-height: 1.1; font-variant-numeric: tabular-nums; }
 .stat span:last-child { font-size: var(--t-1); color: var(--muted); }
@@ -369,6 +440,10 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 /* 功能改进：colgroup 全百分比且合计 100%，避免 fixed 布局把剩余宽度回分给固定列；
    操作列由约 22% 收窄到 17%（约四分之一），腾出的宽度按 2:1 加到问题描述(38%)与期望结果(19%)，按钮同步收紧保证三个按钮同排 */
 .request-table { table-layout: fixed; min-width: 920px; }
+/* 列宽用 class 而非内联 style，保持 CSP style-src 'self' 纯净 */
+.request-table col.c-5p { width: 5%; } .request-table col.c-11p { width: 11%; }
+.request-table col.c-38p { width: 38%; } .request-table col.c-19p { width: 19%; }
+.request-table col.c-10p { width: 10%; } .request-table col.c-17p { width: 17%; }
 .request-table .cell-long { min-width: 0; max-width: none; }
 .request-table td:last-child, .request-table th:last-child { white-space: nowrap; padding-left: 8px; padding-right: 8px; }
 .request-table button { margin: 2px 2px 2px 0; padding: 4px 6px; font-size: var(--t-1); letter-spacing: -.02em; }
@@ -399,6 +474,10 @@ main > section { grid-column: 1 / -1; min-width: 0; }
 /* ---------- 入场序列 + 响应式 + 降级 ---------- */
 .reveal { opacity: 0; transform: translateY(18px); }
 .reveal.in { opacity: 1; transform: none; transition: opacity var(--dur-base) var(--ease), transform var(--dur-base) var(--ease); transition-delay: var(--delay, 0ms); }
+/* 一次编排好的入场序列：6 组、间隔 80ms；用预置档位 class 而非内联 style */
+.rd0 { --delay: 0ms; } .rd1 { --delay: 80ms; } .rd2 { --delay: 160ms; }
+.rd3 { --delay: 240ms; } .rd4 { --delay: 320ms; } .rd5 { --delay: 400ms; }
+.focus-flash { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 1080px) {
   .profile-edit { grid-template-columns: 1fr; }
 }
@@ -436,6 +515,16 @@ main > section { grid-column: 1 / -1; min-width: 0; }
   .timer { font-size: 48px; }
   .summary-rows { grid-template-columns: 1fr; }
   .cell-long { min-width: 160px; max-width: 260px; }
+  /* iOS 输入框字号 <16px 会自动放大页面，窄屏统一抬到 16px */
+  input, select, textarea { font-size: 16px; }
+  .today-row { grid-template-columns: 30px minmax(0, 1fr); gap: 8px 10px; padding: 12px 4px 12px 8px; }
+  .today-dday, .today-go { grid-column: 2; justify-self: start; }
+  .today-go { width: 100%; max-width: 160px; }
+  .section-note { display: none; }
+  .section-divider { gap: 10px; }
+  .today-head { gap: 8px; }
+  .due-chip { margin-left: 0; }
+  .week-strip svg { max-width: 100%; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
