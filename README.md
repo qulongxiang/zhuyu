@@ -98,6 +98,7 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 - **新增 API**：`POST /api/checkins`（打卡 / 补记）、`POST /api/plans/:id/meta`（调整计划配色 / 优先级 / 时间段 / 总量）、`POST /api/tasks/:id/adjust`（调整截止日）；`/api/bootstrap` 增加 `goals`、`todayCards`、`checkins`、`weekly`、`today`。
 - **旧数据保留**：`compat.js` 的 `insertIgnoreSql()` 与 `store.js` 的 `resyncBothWays()` 在冷启动与每 5 分钟做 D1 ↔ DO 双向 `INSERT OR IGNORE` 回补；新列通过 `ensure()` 只做加法；`task_checkins` / `weekly_reports` 纳入 `DATA_TABLES`、`EXPORT_SCOPES` 与 `applyTables()`，导出 / 导入 / 自动备份一并覆盖。
 - **交互反馈**：`globalMask` 全局遮罩覆盖所有非 GET 请求，并发按计数收敛；执行台直接列出可执行任务；任务列表提供「开始」按钮直接控制开始，取消「选中」功能；计划模块删除「类型」并调整字段顺序；资源版本 `?v=20` / `plan-timer-v20`。
+- **冷启动韧性**：`resyncBothWays()` 避免逐行跨绑定写入（D1→DO 每表一次查询、DO→D1 按 200 条 `conn.batch()` 批量提交），防止线上 20 张表的双向回补拖到几十秒；启动会话探测超时放宽到 30 秒，启动看门狗 20 秒超时只给温和提示、资源真正加载失败才报错误（对应 CSP 双 sha256 哈希已同步到 `_headers` / `compat.js` / `plan-timer/hardening.js`）。
 
 ### 账号、权限与协作模块
 
