@@ -1290,7 +1290,11 @@ async function enterApp() {
   $('profileOpen').textContent = '个人中心';
   try { state.account = { ...state.account, ...(await api('/api/account')) }; } catch { /* 保持 auth/state 的信息 */ }
   // 能力探测：精简版本地服务没有改进 / 管理员接口时，隐藏对应模块而不是报错
-  const [hasRequests, hasResetReq] = await Promise.all([probe('/api/requests'), probe('/api/admin/reset-requests')]);
+  // 管理员接口只由管理员探测，避免普通用户产生无谓的 403 控制台噪音
+  const [hasRequests, hasResetReq] = await Promise.all([
+    probe('/api/requests'),
+    state.account?.isAdmin ? probe('/api/admin/reset-requests') : Promise.resolve(false)
+  ]);
   caps = {
     requests: hasRequests,
     admin: !!state.account?.isAdmin,
