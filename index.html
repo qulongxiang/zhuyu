@@ -13,7 +13,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=18" />
+  <link rel="stylesheet" href="/styles.css?v=19" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -27,6 +27,38 @@
       <div class="boot-tip">正在整理你的计划…</div>
     </div>
   </div>
+
+  <!-- 启动看门狗：脚本 / 样式或网络加载失败时，给出明确提示与重试入口，不永久卡在启动态。
+       该内联脚本按 CSP sha256 哈希在 _headers / compat.js / hardening.js 中放行。 -->
+  <script>
+  (function () {
+    window.__PT_BOOT_OK__ = false;
+    function fail() {
+      var b = document.getElementById('bootScreen');
+      if (!b || b.hidden || window.__PT_BOOT_OK__) return;
+      b.innerHTML = '<div class="boot-inner"><span class="boot-mark">序</span><div class="boot-name">明序</div>'
+        + '<p class="boot-err">页面资源加载失败，通常是网络或代理暂时不可用。</p>'
+        + '<p class="boot-hint">请检查网络后重试；若反复出现，可清除站点缓存。</p>'
+        + '<div class="boot-btns"><button type="button" id="bootRetry">重新加载</button>'
+        + '<button type="button" id="bootClean">清除缓存并重试</button></div></div>';
+      document.getElementById('bootRetry').onclick = function () { location.reload(); };
+      document.getElementById('bootClean').onclick = function () {
+        if (window.caches) caches.keys().then(function (ks) {
+          return Promise.all(ks.map(function (k) { return caches.delete(k); }));
+        }).catch(function () {});
+        if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations().then(function (rs) {
+          rs.forEach(function (r) { r.unregister(); });
+        }).catch(function () {});
+        setTimeout(function () { location.reload(); }, 500);
+      };
+    }
+    window.addEventListener('error', function (e) {
+      var t = e && e.target;
+      if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) setTimeout(fail, 1500);
+    }, true);
+    setTimeout(fail, 8000);
+  })();
+  </script>
 
   <!-- 认证：默认登录页；注册页与忘记密码页各自独立，切换不产生页面跳转 -->
   <div id="authScreen" class="auth-screen" hidden>
@@ -372,6 +404,6 @@
 
   </main>
 
-  <script src="/app.js?v=18"></script>
+  <script src="/app.js?v=19"></script>
 </body>
 </html>

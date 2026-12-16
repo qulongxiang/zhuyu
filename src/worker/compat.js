@@ -154,7 +154,7 @@ export function applySecurityHeaders(res, api = false) {
 	res.setHeader('Referrer-Policy', 'no-referrer');
 	res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=(), usb=()');
 	res.setHeader('Content-Security-Policy', [
-		"default-src 'self'", "script-src 'self'", "style-src 'self'", "img-src 'self' data:",
+		"default-src 'self'", "script-src 'self' 'sha256-9SUJi48/zpu7xklAv8Ant9ydadzgFYtfIbZtgO2d2yU=' 'sha256-MFf9LUsoTR15yipWkRkGNp9p2Z/6ru9EsBWjZqdqKSw='", "style-src 'self'", "img-src 'self' data:",
 		"connect-src 'self'", "font-src 'self' data:", "object-src 'none'", "base-uri 'self'",
 		"form-action 'self'", "frame-ancestors 'none'"
 	].join('; '));

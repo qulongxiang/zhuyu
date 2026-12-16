@@ -703,7 +703,7 @@ async function load() {
 // ---------- 认证：启动态 → 登录 / 注册 / 忘记密码三视图 ----------
 const CAPTCHA_FAILED_IMG = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(
   '<svg xmlns="http://www.w3.org/2000/svg" width="132" height="44"><rect width="132" height="44" fill="#eef6f2"/><text x="66" y="27" text-anchor="middle" fill="#0b7260" font-size="12" font-family="sans-serif">加载失败，点击重试</text></svg>');
-function hideBoot() { $('bootScreen').hidden = true; }
+function hideBoot() { window.__PT_BOOT_OK__ = true; $('bootScreen').hidden = true; }
 function showAuth(msg = '') {
   hideBoot();
   $('authScreen').hidden = false;
