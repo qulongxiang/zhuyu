@@ -169,7 +169,7 @@ export function applySecurityHeaders(res, api = false) {
 	res.setHeader('Referrer-Policy', 'no-referrer');
 	res.setHeader('Permissions-Policy', 'geolocation=(), microphone=(), camera=(), payment=(), usb=()');
 	res.setHeader('Content-Security-Policy', [
-		"default-src 'self'", "script-src 'self' 'sha256-Nf5fhXKYwUiixkS07VPICQe8GLfML45TtPEUknUdJ6s=' 'sha256-uMm+jQQLz37StsFYLg8ayMKC4e9cSFxProToFZ3e2nk='", "style-src 'self'", "img-src 'self' data:",
+		"default-src 'self'", "script-src 'self' 'sha256-492EZL7OgPqXqHhM6FctDlvcGdOvqnQGZZL9QsCxC98=' 'sha256-1isAmhA/swRGeD0Qz3SkLF2s9rGXFBOG1RMAJ5/MPlA='", "style-src 'self'", "img-src 'self' data:",
 		"connect-src 'self'", "font-src 'self' data:", "object-src 'none'", "base-uri 'self'",
 		"form-action 'self'", "frame-ancestors 'none'"
 	].join('; '));

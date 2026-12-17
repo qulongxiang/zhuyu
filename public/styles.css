@@ -55,7 +55,7 @@ body {
   background-size: 64px 64px, 64px 64px, 220px 220px;
 }
 /* 侧栏 / 底部 Tab / 全局遮罩为固定层，单独定位；其余内容层统一相对定位 */
-body > *:not(.atmos):not(.boot-screen):not(.side-nav):not(.mobile-tabs):not(.global-mask) { position: relative; z-index: 1; }
+body > *:not(.atmos):not(.boot-screen):not(.side-nav):not(.mobile-tabs):not(.global-mask):not(.modal-layer) { position: relative; z-index: 1; }
 h1, h2, h3 { margin: 0; font-weight: 700; letter-spacing: -.02em; line-height: 1.2; }
 h2 { font-family: var(--font-display); font-size: 26px; }
 h3 { font-size: var(--t-4); }
@@ -552,7 +552,15 @@ main > .section-divider { grid-column: 1 / -1; display: flex; align-items: cente
   background: rgba(255, 255, 255, .94); backdrop-filter: blur(12px);
   border: 1px solid var(--line); border-radius: var(--r-md); box-shadow: var(--sh-1);
 }
-.side-title { font-size: 11px; letter-spacing: .18em; color: var(--muted); padding: 0 10px 12px; border-bottom: 1px solid var(--line); margin-bottom: 8px; }
+/* 侧栏顶部品牌标题：取代原先的「模块菜单」小字，不再有底部品牌行 */
+.side-brand { display: flex; align-items: center; gap: 10px; padding: 2px 8px 16px;
+  border-bottom: 1px solid var(--line); margin-bottom: 10px; }
+.side-brand-mark { display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 34px;
+  border-radius: 10px; background: var(--accent); color: #fff; font-family: var(--font-display);
+  font-size: 17px; font-weight: 700; }
+.side-brand-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.side-brand-text b { font-family: var(--font-display); font-size: 15px; font-weight: 700; color: var(--ink); letter-spacing: .02em; }
+.side-brand-text small { font-size: 10px; line-height: 1.4; color: var(--muted); }
 .side-items { display: grid; gap: 4px; }
 .menu-btn {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 46px; padding: 8px 12px;
@@ -564,7 +572,6 @@ main > .section-divider { grid-column: 1 / -1; display: flex; align-items: cente
 .menu-btn.active { background: var(--accent-soft); color: var(--accent); border-color: #cbe6dc; }
 .menu-ico { display: inline-flex; width: 20px; height: 20px; flex: 0 0 20px; }
 .menu-ico svg { width: 20px; height: 20px; }
-.side-foot { margin-top: auto; padding: 14px 10px 2px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted); letter-spacing: .1em; }
 .mobile-tabs { display: none; }
 @media (min-width: 1081px) { .mobile-tabs { display: none !important; } }
 @media (max-width: 1080px) {
@@ -600,6 +607,39 @@ main { gap: 26px; }
   font-size: 14px; font-weight: 600; color: var(--ink); }
 .mask-spin { width: 18px; height: 18px; border: 2px solid var(--accent-soft); border-top-color: var(--accent);
   border-radius: 50%; animation: btn-spin .7s linear infinite; }
+
+/* ---------- 统一居中询问 / 提示弹窗 ---------- */
+.modal-layer { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center;
+  padding: 20px; background: rgba(22, 36, 31, .38); backdrop-filter: blur(4px); }
+.modal-box { width: min(420px, 100%); padding: 26px 26px 22px; background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--sh-3);
+  animation: modal-in .18s var(--ease) both; }
+/* 只用透明度入场，避免动画期间位移让弹窗看起来没有严格居中 */
+@keyframes modal-in { from { opacity: 0; } to { opacity: 1; } }
+.modal-head { display: flex; align-items: center; gap: 12px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.modal-ico { display: grid; place-items: center; width: 34px; height: 34px; flex: 0 0 34px;
+  border-radius: 10px; background: var(--accent-soft); color: var(--accent);
+  font-family: var(--font-display); font-size: 17px; font-weight: 700; }
+.modal-ico.danger { background: #fbe9e6; color: var(--danger); }
+.modal-head h3 { margin: 0; font-family: var(--font-display); font-size: 17px; font-weight: 700; color: var(--ink); }
+.modal-text { margin: 18px 0 20px; font-size: 14px; line-height: 1.8; color: var(--ink); overflow-wrap: anywhere; }
+.modal-input { width: 100%; margin: 0 0 14px; }
+.modal-err { margin: 0 0 12px; font-size: 12px; color: var(--danger); }
+.modal-actions { display: flex; justify-content: flex-end; gap: 10px; padding-top: 16px; border-top: 1px solid var(--line); }
+.modal-actions button { min-width: 88px; min-height: 42px; padding: 8px 18px; font-size: 13px; font-weight: 600; }
+.modal-actions button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+.modal-actions button.danger:hover { background: #8f2f28; }
+
+/* ---------- 列表分页：每页 10 条，超出才显示翻页条 ---------- */
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--line-strong); }
+.pager-info { font-size: 12px; color: var(--muted); font-family: var(--font-mono); }
+.pager-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pager-btns button { min-width: 34px; min-height: 34px; padding: 4px 10px; font-size: 12px; font-weight: 600;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--ink); border-radius: var(--r-sm); }
+.pager-btns button:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+.pager-btns button.cur { background: var(--accent); border-color: var(--accent); color: #fff; }
+.pager-btns button:disabled { opacity: .45; cursor: default; }
 
 /* ---------- 配色：计划 / 任务色点与目标卡主色 ---------- */
 .color-dot { display: inline-block; width: 9px; height: 9px; flex: 0 0 9px; border-radius: 50%;
@@ -718,4 +758,6 @@ main { gap: 26px; }
   .weekly-stats { grid-template-columns: 1fr; }
   .weekly-four { grid-template-columns: 1fr; }
   .today-acts button { padding: 5px 9px; }
+  .pager { justify-content: center; }
+  .modal-box { padding: 22px 20px 18px; }
 }

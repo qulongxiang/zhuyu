@@ -130,9 +130,10 @@ const statusName = { todo: '待开始', doing: '执行中', done: '已完成', s
 const priorityName = { high: '高', normal: '普通', low: '低' };
 const priorityRank = { high: 0, normal: 1, low: 2 };
 const backlogMap = () => Object.fromEntries((state.backlog || []).map((b) => [b.id, b.title]));
+// 默认「最新时间」；「自定义顺序」保留移动排序的结果，「按优先级」按优先级分组
 const sortByChoice = (arr, choice) => choice === 'priority'
   ? [...arr].sort((a, b) => (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1))
-  : arr;
+  : choice === 'custom' ? arr : byRecent(arr);
 
 function focusSec(t) {
   let s = t.actual_focus_sec || 0;
@@ -182,6 +183,130 @@ function bindLongToggles(root) {
     };
   });
 }
+
+// ---------- 统一居中询问 / 提示弹窗（替代原生 confirm / alert / prompt） ----------
+let uiModalResolve = null;
+function closeUiModal(value) {
+  const m = $('uiModal');
+  if (m) m.hidden = true;
+  document.removeEventListener('keydown', uiModalKey);
+  if (uiModalResolve) { const r = uiModalResolve; uiModalResolve = null; r(value); }
+}
+function uiModalKey(e) {
+  if (e.key === 'Escape') { closeUiModal(null); return; }
+  if (e.key === 'Enter' && !$('uiModalInput').hidden) { e.preventDefault(); $('uiModalOk').click(); }
+}
+function openUiModal(opt) {
+  return new Promise((resolve) => {
+    if (uiModalResolve) closeUiModal(null);
+    uiModalResolve = resolve;
+    $('uiModalTitle').textContent = opt.title;
+    $('uiModalText').textContent = opt.text;
+    $('uiModalIco').textContent = opt.ico || (opt.input ? '✎' : '?');
+    $('uiModalIco').className = 'modal-ico' + (opt.danger ? ' danger' : '');
+    const inp = $('uiModalInput');
+    inp.hidden = !opt.input;
+    inp.type = opt.input?.type === 'date' ? 'date' : 'text';
+    inp.value = opt.input?.value != null ? String(opt.input.value) : '';
+    inp.placeholder = opt.input?.placeholder || '';
+    $('uiModalErr').hidden = true;
+    $('uiModalCancel').hidden = opt.cancelText === '';
+    $('uiModalCancel').textContent = opt.cancelText || '取消';
+    $('uiModalOk').textContent = opt.okText || '确定';
+    $('uiModalOk').className = opt.danger ? 'danger' : 'primary';
+    $('uiModal').hidden = false;
+    document.addEventListener('keydown', uiModalKey);
+    $('uiModalOk').onclick = () => {
+      if (opt.input) {
+        const v = inp.value.trim();
+        if (opt.input.validate && !opt.input.validate(v)) {
+          $('uiModalErr').textContent = opt.input.error || '输入格式不正确';
+          $('uiModalErr').hidden = false;
+          return;
+        }
+        closeUiModal(v || null);
+      } else closeUiModal(true);
+    };
+    $('uiModalCancel').onclick = () => closeUiModal(opt.input ? null : false);
+    $('uiModal').onclick = (e) => { if (e.target === $('uiModal')) closeUiModal(opt.input ? null : false); };
+    setTimeout(() => { try { (opt.input ? inp : $('uiModalOk')).focus(); } catch { /* 忽略焦点异常 */ } }, 30);
+  });
+}
+const uiConfirm = (text, opt = {}) => openUiModal({
+  title: opt.title || '确认操作', text, okText: opt.okText || '确定', danger: opt.danger, ico: opt.ico
+});
+const uiAlert = (text, opt = {}) => openUiModal({
+  title: opt.title || '提示', text, okText: opt.okText || '知道了', cancelText: '', ico: opt.ico || '✓'
+});
+const uiPrompt = (text, value, opt = {}) => openUiModal({
+  title: opt.title || '请输入', text,
+  input: { value, type: opt.type, placeholder: opt.placeholder, validate: opt.validate, error: opt.error },
+  okText: opt.okText || '确定'
+});
+
+// ---------- 列表通用规则：默认 10 条分页 + 默认按最新时间排序 ----------
+const PAGE_SIZE = 10;
+const pageState = Object.create(null);
+// 后端字段兼有 camelCase 与 snake_case；无时区的时间按 UTC 处理，只用于排序不改变展示口径。
+const TIME_KEYS = ['created_at', 'createdAt', 'updated_at', 'updatedAt', 'occurred_at', 'occurredAt',
+  'lastLoginAt', 'completed_at', 'completedAt', 'target_date', 'due_at', 'start_at', 'week_start', 'handledAt'];
+function timeOf(x) {
+  for (const k of TIME_KEYS) {
+    const v = x?.[k];
+    if (!v) continue;
+    let s = String(v).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return Date.parse(s + 'T00:00:00Z');
+    if (!/([Zz]|[+-]\d{2}:?\d{2})$/.test(s)) s = s.replace(' ', 'T') + 'Z';
+    const n = Date.parse(s);
+    if (!Number.isNaN(n)) return n;
+  }
+  return 0;
+}
+// 稳定倒序：时间相同保持原顺序，避免排序抖动
+function byRecent(arr) {
+  return (arr || []).map((x, i) => ({ x, i, t: timeOf(x) }))
+    .sort((a, b) => (b.t - a.t) || (a.i - b.i)).map((o) => o.x);
+}
+function pageSlice(key, arr) {
+  const pages = Math.max(1, Math.ceil(arr.length / PAGE_SIZE));
+  const page = Math.min(Math.max(1, pageState[key] || 1), pages);
+  pageState[key] = page;
+  const info = { page, pages, total: arr.length };
+  pageState[key + ':info'] = info;
+  return { ...info, items: arr.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE) };
+}
+// anchor 为分页条插入位置（表格传 .table-wrap，普通列表传容器本身）
+function pagerUI(key, anchor, rerender, noun = '条') {
+  if (!anchor) return;
+  let el = $('pager-' + key);
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'pager'; el.id = 'pager-' + key;
+    anchor.after(el);
+  }
+  const info = pageState[key + ':info'] || { page: 1, pages: 1, total: 0 };
+  if (info.pages <= 1) { el.hidden = true; el.innerHTML = ''; return; }
+  el.hidden = false;
+  const p = info.page, last = info.pages;
+  const nums = [];
+  const from = Math.max(1, Math.min(p - 2, last - 4));
+  for (let i = from; i < Math.min(last, from + 4) + 1; i++) nums.push(i);
+  el.innerHTML = `<span class="pager-info">共 ${info.total} ${noun} · 每页 ${PAGE_SIZE} ${noun} · 第 ${p}/${last} 页</span>
+    <span class="pager-btns">
+      <button type="button" data-pg="1" ${p === 1 ? 'disabled' : ''}>首页</button>
+      <button type="button" data-pg="${p - 1}" ${p === 1 ? 'disabled' : ''}>上一页</button>
+      ${nums.map((n) => `<button type="button" data-pg="${n}" class="${n === p ? 'cur' : ''}">${n}</button>`).join('')}
+      <button type="button" data-pg="${p + 1}" ${p === last ? 'disabled' : ''}>下一页</button>
+      <button type="button" data-pg="${last}" ${p === last ? 'disabled' : ''}>末页</button>
+    </span>`;
+  el.querySelectorAll('button[data-pg]').forEach((b) => {
+    b.onclick = () => { pageState[key] = Number(b.dataset.pg); rerender(); };
+  });
+}
+const dateInputOpt = (label) => ({
+  title: label, type: 'date', okText: '保存',
+  validate: (v) => /^\d{4}-\d{2}-\d{2}$/.test(v), error: '日期格式应为 YYYY-MM-DD'
+});
 
 // ---------- 计算层：今天要处理 / 截止倒计时 / 近 7 天打卡 ----------
 // 无时区的 datetime-local 按浏览器本地时间解析；带 Z 或 ±HH:MM 的按绝对时刻解析。
@@ -236,11 +361,13 @@ function renderToday() {
   } else { note.hidden = true; note.textContent = ''; }
   const maxDay = localDay();
   const minDay = new Date(Date.parse(maxDay + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
-  $('todayList').innerHTML = cards.length ? cards.map((c, i) => {
+  // 今日清单保留后端业务顺序（昨日漏打卡置顶、逾期靠前），同样按 10 条分页
+  const pg = pageSlice('today', cards);
+  $('todayList').innerHTML = pg.items.length ? pg.items.map((c, i) => {
     const tone = c.tone === 'rest' ? 'rest' : c.tone === 'roll' ? 'roll' : c.overdue > 0 ? 'overdue' : 'today';
     const dday = c.overdue > 0 ? `逾期 ${c.overdue} 天` : c.due === maxDay ? '今天截止' : `还有 ${Math.round((Date.parse(c.due + 'T00:00:00Z') - Date.parse(maxDay + 'T00:00:00Z')) / 86400000)} 天`;
     return `<div class="today-row ${tone} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
-      <span class="today-no">${String(i + 1).padStart(2, '0')}</span>
+      <span class="today-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
       <div class="today-main">
         <div class="today-title"><span class="color-dot c-${esc(c.color)}"></span>${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? '<span class="pin-tag">已置顶</span>' : ''}</div>
         <div class="today-meta">
@@ -276,17 +403,16 @@ function renderToday() {
   root.querySelectorAll('button[data-today-done]').forEach((btn) => {
     btn.onclick = async () => {
       try { await api(`/api/tasks/${btn.dataset.todayDone}/start`, 'POST', {}).catch(() => {}); await api(`/api/tasks/${btn.dataset.todayDone}/complete`, 'POST', {}); await load(); }
-      catch (e) { alert(e.message); }
+      catch (e) { uiAlert(e.message); }
     };
   });
   root.querySelectorAll('button[data-today-adjust]').forEach((btn) => {
     btn.onclick = async () => {
       const next = new Date(Date.parse(maxDay + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);
-      const v = prompt('把截止日调整到（YYYY-MM-DD）：', next);
+      const v = await uiPrompt('把截止日调整到', next, dateInputOpt('调整截止日'));
       if (!v) return;
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) { alert('日期格式应为 YYYY-MM-DD'); return; }
       try { await api(`/api/tasks/${btn.dataset.todayAdjust}/adjust`, 'POST', { dueDate: v }); await load(); }
-      catch (e) { alert(e.message); }
+      catch (e) { uiAlert(e.message); }
     };
   });
   root.querySelectorAll('button[data-today-makeup]').forEach((btn) => {
@@ -299,9 +425,10 @@ function renderToday() {
         await api('/api/checkins', 'POST', { taskId: btn.dataset.makeupOk,
           day: row.querySelector('.mk-day').value, minutes: Number(row.querySelector('.mk-min').value) || 0 });
         await load();
-      } catch (e) { alert(e.message); }
+      } catch (e) { uiAlert(e.message); }
     };
   });
+  pagerUI('today', root, renderToday, '件待处理');
 }
 
 // 最近一个未完成计划的截止倒计时（D-day），只做展示不改数据
@@ -378,7 +505,8 @@ function itemActions(id, kind, voided, extra = '') {
 function renderPlans() {
   const bm = backlogMap();
   const list = sortByChoice(state.plans, $('planSort').value);
-  $('planList').innerHTML = list.map((p) => {
+  const pg = pageSlice('plans', list);
+  $('planList').innerHTML = pg.items.map((p) => {
     const done = (p.tasks || []).filter((t) => t.status === 'done').length;
     const voided = p.status === 'voided';
     const source = p.source_backlog_id && bm[p.source_backlog_id] ? ` · 来自预备：${esc(bm[p.source_backlog_id])}` : '';
@@ -395,13 +523,14 @@ function renderPlans() {
   $('planList').querySelectorAll('button[data-plan-act]').forEach((btn) => {
     btn.onclick = async () => {
       const isDel = btn.dataset.planAct === 'delete';
-      if (!confirm(isDel ? '确定删除这个计划？未执行的计划可删除，删除后不可恢复。' : '确定作废这个计划？作废后记录仍会保留。')) return;
+      if (!await uiConfirm(isDel ? '确定删除这个计划？未执行的计划可删除，删除后不可恢复。' : '确定作废这个计划？作废后记录仍会保留。', { danger: isDel, title: isDel ? '删除计划' : '作废计划' })) return;
       try { await api(`/api/plans/${btn.dataset.id}/${isDel ? 'delete' : 'void'}`, 'POST', {}); await load(); }
-      catch (e) { alert(e.message); }
+      catch (e) { uiAlert(e.message); }
     };
   });
   const options = state.plans.filter((p) => p.status !== 'voided').map((p) => `<option value="${esc(p.id)}">${esc(p.title)}</option>`).join('');
   $('taskPlan').innerHTML = '<option value="">独立任务</option>' + options;
+  pagerUI('plans', $('planList'), renderPlans, '个计划');
 }
 
 function bindMoves(root) {
@@ -410,7 +539,7 @@ function bindMoves(root) {
       try {
         await api(`/api/${btn.dataset.kind}/${btn.dataset.id}/move`, 'POST', { direction: btn.dataset.move });
         await load();
-      } catch (e) { alert(e.message); }
+      } catch (e) { uiAlert(e.message); }
     };
   });
 }
@@ -425,7 +554,8 @@ function renderExecTaskList() {
   tasks.sort((a, b) => (a.status === 'doing' ? -1 : 0) - (b.status === 'doing' ? -1 : 0));
   if (currentTaskId && tasks.some((t) => t.id === currentTaskId)) { /* 保留当前选择 */ }
   else currentTaskId = tasks.length ? tasks[0].id : null;
-  $('execTaskList').innerHTML = tasks.length ? tasks.map((t) => {
+  const pg = pageSlice('exec', tasks);
+  $('execTaskList').innerHTML = pg.items.length ? pg.items.map((t) => {
     const running = t.status === 'doing' && !!t.run_active_since;
     const plan = planOf(t.plan_id);
     return `<button type="button" class="exec-task ${t.id === currentTaskId ? 'active' : ''} ${running ? 'running' : ''}" data-exec-task="${esc(t.id)}">
@@ -437,12 +567,14 @@ function renderExecTaskList() {
   $('execTaskList').querySelectorAll('button[data-exec-task]').forEach((btn) => {
     btn.onclick = () => { currentTaskId = btn.dataset.execTask; renderExecution(); renderExecTaskList(); };
   });
+  pagerUI('exec', $('execTaskList'), renderExecTaskList, '个任务');
 }
 
 function renderTaskList() {
   const bm = backlogMap();
   const list = sortByChoice(allTasks(), $('taskSort').value);
-  $('taskList').innerHTML = list.map((t) => {
+  const pg = pageSlice('tasks', list);
+  $('taskList').innerHTML = pg.items.map((t) => {
     const voided = t.status === 'voided';
     const plan = planOf(t.plan_id);
     const planInfo = plan ? `所属计划：<b>${esc(plan.title)}</b>` : '独立任务（无所属计划）';
@@ -472,18 +604,19 @@ function renderTaskList() {
           await load();
           applyMenu('desk');
           $('execSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
-        } catch (err) { alert(err.message); }
+        } catch (err) { uiAlert(err.message); }
         return;
       }
       const isDel = act === 'delete';
-      if (!confirm(isDel ? '确定删除这个任务？未执行的任务可删除，删除后不可恢复。' : '确定作废这个任务？作废后记录仍会保留。')) return;
+      if (!await uiConfirm(isDel ? '确定删除这个任务？未执行的任务可删除，删除后不可恢复。' : '确定作废这个任务？作废后记录仍会保留。', { danger: isDel, title: isDel ? '删除任务' : '作废任务' })) return;
       try {
         await api(`/api/tasks/${id}/${isDel ? 'delete' : 'void'}`, 'POST', {});
         if (currentTaskId === id) currentTaskId = null;
         await load();
-      } catch (err) { alert(err.message); }
+      } catch (err) { uiAlert(err.message); }
     };
   });
+  pagerUI('tasks', $('taskList'), renderTaskList, '个任务');
 }
 
 function renderExecution() {
@@ -527,7 +660,8 @@ function renderBacklog() {
   const n = (s) => items.filter((b) => b.status === s).length;
   $('backlogStats').innerHTML = `共 <b>${items.length}</b> 条　·　待分析 <b>${n('idea')}</b>　·　已分析 <b>${n('analyzed')}</b>　·　已转正 <b>${n('promoted')}</b>`;
   const shown = poolFilter === 'all' ? items : items.filter((b) => b.status === poolFilter);
-  $('backlogList').innerHTML = shown.map((b) => {
+  const pg = pageSlice('backlog', byRecent(shown));
+  $('backlogList').innerHTML = pg.items.map((b) => {
     const a = b.analysis;
     const canUse = b.status !== 'promoted' && b.status !== 'dropped';
     const steps = a?.decomposition || [];
@@ -573,27 +707,30 @@ function renderBacklog() {
   $('backlogList').querySelectorAll('button[data-act]').forEach((btn) => {
     btn.onclick = async () => {
       const act = btn.dataset.act;
-      if (act === 'delete' && !confirm('确定删除这条预备计划记录？')) return;
-      if (act === 'delete-analysis' && !confirm('删除这份分析结果？删除后可重新分析。')) return;
-      if (act === 'promote' && !confirm('将按分析结果生成正式计划与任务，确定转为计划？')) return;
+      if (act === 'delete' && !await uiConfirm('确定删除这条预备计划记录？', { danger: true, title: '删除记录' })) return;
+      if (act === 'delete-analysis' && !await uiConfirm('删除这份分析结果？删除后可重新分析。', { danger: true, title: '删除分析' })) return;
+      if (act === 'promote' && !await uiConfirm('将按分析结果生成正式计划与任务，确定转为计划？')) return;
       try {
         const r = await api(`/api/backlog/${btn.dataset.id}/${act}`, 'POST', {});
-        if (act === 'promote') alert(`已转为执行计划，生成 ${r.tasks} 个任务`);
-        if (act === 'to-task') alert(`已转为独立任务：${r.title}`);
+        if (act === 'promote') uiAlert(`已转为执行计划，生成 ${r.tasks} 个任务`);
+        if (act === 'to-task') uiAlert(`已转为独立任务：${r.title}`);
         await load();
-      } catch (e) { alert(e.message); }
+      } catch (e) { uiAlert(e.message); }
     };
   });
+  pagerUI('backlog', $('backlogList'), renderBacklog, '条记录');
 }
 
 function renderSuggestions() {
-  $('suggestionList').innerHTML = state.suggestions.map((s) => `
+  const pg = pageSlice('suggestions', byRecent(state.suggestions));
+  $('suggestionList').innerHTML = pg.items.map((s) => `
     <div class="card"><div class="tag">${esc(s.kind)} · 置信度 ${Number(s.confidence).toFixed(2)}</div>
       <div class="title">${esc(s.content)}</div><div class="reason">为什么：${esc(s.reason)}</div>
       <div class="actions"><button data-id="${esc(s.id)}">采纳</button></div></div>`).join('') || '<div class="muted">暂无建议，添加几个任务后点「重新计算」</div>';
   $('suggestionList').querySelectorAll('button[data-id]').forEach((b) => {
-    b.onclick = async () => { try { await api(`/api/suggestions/${b.dataset.id}/accept`, 'POST', {}); await load(); } catch (e) { alert(e.message); } };
+    b.onclick = async () => { try { await api(`/api/suggestions/${b.dataset.id}/accept`, 'POST', {}); await load(); } catch (e) { uiAlert(e.message); } };
   });
+  pagerUI('suggestions', $('suggestionList'), renderSuggestions, '条建议');
 }
 
 // ---------- 分组菜单：同类模块收进同一菜单，PC 侧栏 / 窄屏底部 Tab ----------
@@ -601,8 +738,8 @@ const MENU_GROUPS = [
   { key: 'desk', label: '工作台', sub: '今天要处理 · 执行台' },
   { key: 'goal', label: '目标', sub: '目标看板 · 计划 · 任务' },
   { key: 'collect', label: '收集', sub: '预备池 · 规划建议' },
-  { key: 'review', label: '复盘', sub: '周报 · 日志 · 功能改进' },
-  { key: 'manage', label: '管理', sub: '个人中心 · 用户 · 数据安全' }
+  { key: 'review', label: '复盘', sub: '周报 · 功能改进' },
+  { key: 'manage', label: '管理', sub: '个人中心 · 用户 · 日志 · 数据安全' }
 ];
 const MENU_ICON = {
   desk: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 13h8"/></svg>',
@@ -617,7 +754,7 @@ function renderHeaderNav() {
   if (!nav || !tabs) return;
   const items = MENU_GROUPS.map((g) => `<button type="button" data-menu="${g.key}" class="menu-btn" title="${esc(g.sub)}">
     <span class="menu-ico">${MENU_ICON[g.key]}</span><span class="menu-label">${esc(g.label)}</span></button>`).join('');
-  nav.innerHTML = `<div class="side-title">模块菜单</div><div class="side-items">${items}</div><div class="side-foot">明序 · 计划台</div>`;
+  nav.innerHTML = `<div class="side-brand"><span class="side-brand-mark">序</span><div class="side-brand-text"><b>明序计划台</b><small>把想做的事，排成能做完的顺序</small></div></div><div class="side-items">${items}</div>`;
   tabs.innerHTML = MENU_GROUPS.map((g) => `<button type="button" data-menu="${g.key}" class="tab-btn"><span class="menu-ico">${MENU_ICON[g.key]}</span><span>${esc(g.label)}</span></button>`).join('');
   [...nav.querySelectorAll('[data-menu]'), ...tabs.querySelectorAll('[data-menu]')].forEach((b) => {
     b.onclick = () => applyMenu(b.dataset.menu);
@@ -629,12 +766,12 @@ function applyMenu(key) {
   document.querySelectorAll('main > section[data-group]').forEach((s) => { s.hidden = s.dataset.group !== activeMenu; });
   if (activeMenu === 'manage') {
     $('adminSection').hidden = !caps.admin;
-    $('requestSection').hidden = true;
-    $('logSection').hidden = true;
-  } else if (activeMenu === 'review') {
     $('logSection').hidden = !caps.logs;
+    $('requestSection').hidden = true;
+  } else if (activeMenu === 'review') {
     $('requestSection').hidden = !caps.requests;
     $('adminSection').hidden = true;
+    $('logSection').hidden = true;
   } else {
     $('adminSection').hidden = true;
     $('logSection').hidden = true;
@@ -651,7 +788,8 @@ async function loadUsers() {
   if (!caps.admin) return;
   try {
     state.users = await api('/api/admin/users');
-    $('userTable').innerHTML = state.users.map((u) => `<tr>
+    const pg = pageSlice('users', byRecent(state.users));
+    $('userTable').innerHTML = pg.items.map((u) => `<tr>
       <td class="no">${u.no}</td><td class="mono">${esc(u.username)}</td><td>${esc(u.nickname)}</td>
       <td class="mono">${esc(fmtTime(u.lastLoginAt))}</td>
       <td><span class="badge ${u.role === 'admin' ? 'badge-admin' : 'badge-user'}">${u.role === 'admin' ? '管理员' : '普通用户'}</span></td>
@@ -660,24 +798,25 @@ async function loadUsers() {
     $('userTable').querySelectorAll('button[data-role]').forEach((b) => {
       b.onclick = async () => {
         try { await api(`/api/admin/users/${b.dataset.role}/role`, 'POST', { role: b.dataset.cur === 'admin' ? 'user' : 'admin' }); await loadUsers(); }
-        catch (e) { alert(e.message); }
+        catch (e) { uiAlert(e.message); }
       };
     });
     $('userTable').querySelectorAll('button[data-reset]').forEach((b) => {
       b.onclick = async () => {
-        if (!confirm('确定重置该用户密码？重置后原会话会全部失效。')) return;
-        try { await api(`/api/admin/users/${b.dataset.reset}/reset-password`, 'POST', {}); alert('密码已重置'); await loadUsers(); await loadResetRequests(); }
-        catch (e) { alert(e.message); }
+        if (!await uiConfirm('确定重置该用户密码？重置后原会话会全部失效。', { title: '重置密码' })) return;
+        try { await api(`/api/admin/users/${b.dataset.reset}/reset-password`, 'POST', {}); uiAlert('密码已重置'); await loadUsers(); await loadResetRequests(); }
+        catch (e) { uiAlert(e.message); }
       };
     });
     // 删除账号：仅超级账号可见，删除后该账号凭证、会话与业务数据一并清除
     $('userTable').querySelectorAll('button[data-del-user]').forEach((b) => {
       b.onclick = async () => {
-        if (!confirm(`确定删除账号「${b.dataset.name}」？删除后该账号无法再登录，其数据将一并清除。`)) return;
-        try { await api(`/api/admin/users/${b.dataset.delUser}/delete`, 'POST', {}); alert('账号已删除'); await loadUsers(); await loadResetRequests(); }
-        catch (e) { alert(e.message); }
+        if (!await uiConfirm(`确定删除账号「${b.dataset.name}」？删除后该账号无法再登录，其数据将一并清除。`, { danger: true, title: '删除账号' })) return;
+        try { await api(`/api/admin/users/${b.dataset.delUser}/delete`, 'POST', {}); uiAlert('账号已删除'); await loadUsers(); await loadResetRequests(); }
+        catch (e) { uiAlert(e.message); }
       };
     });
+    pagerUI('users', $('userTable').closest('.table-wrap'), loadUsers, '个账号');
   } catch (e) { $('userTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
@@ -704,7 +843,8 @@ async function loadResetRequests() {
   try {
     state.resetRequests = await api('/api/admin/reset-requests');
     renderResetReqNotice();
-    $('resetReqTable').innerHTML = state.resetRequests.map((r) => `<tr>
+    const pg = pageSlice('resetReq', byRecent(state.resetRequests));
+    $('resetReqTable').innerHTML = pg.items.map((r) => `<tr>
       <td class="no">${r.no}</td><td class="mono">${esc(r.username)}</td><td>${esc(r.nickname)}</td>
       <td class="mono">${esc(fmtTime(r.createdAt))}</td>
       <td><span class="badge ${r.status === 'handled' ? 'badge-resolved' : 'badge-open'}">${r.status === 'handled' ? '已处理' : '待处理'}</span></td>
@@ -713,7 +853,7 @@ async function loadResetRequests() {
     $('resetReqTable').querySelectorAll('button[data-handle]').forEach((b) => {
       b.onclick = async () => {
         try { await api(`/api/admin/reset-requests/${b.dataset.handle}/handle`, 'POST', {}); await loadResetRequests(); }
-        catch (e) { alert(e.message); }
+        catch (e) { uiAlert(e.message); }
       };
     });
     $('resetReqTable').querySelectorAll('button[data-goto-user]').forEach((b) => {
@@ -726,6 +866,7 @@ async function loadResetRequests() {
         }
       };
     });
+    pagerUI('resetReq', $('resetReqTable').closest('.table-wrap'), loadResetRequests, '条请求');
   } catch (e) { $('resetReqHint').textContent = '请求列表加载失败，点击重试'; $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
@@ -753,7 +894,8 @@ async function loadRequests() {
   if (!caps.requests) return;
   try {
     state.requests = await api('/api/requests');
-    $('requestTable').innerHTML = state.requests.map((r) => `<tr>
+    const pg = pageSlice('requests', byRecent(state.requests));
+    $('requestTable').innerHTML = pg.items.map((r) => `<tr>
       <td class="no">${r.no}</td><td>${esc(r.author)}${r.mine ? ' <span class="muted">(我)</span>' : ''}</td>
       <td class="cell-long">${longCell(r.description)}</td><td class="cell-long">${longCell(r.expected || '—')}</td>
       <td><span class="badge ${r.status === 'resolved' ? 'badge-resolved' : 'badge-open'}">${r.status === 'resolved' ? '已解决' : '待处理'}</span></td>
@@ -761,35 +903,38 @@ async function loadRequests() {
     </tr>`).join('') || '<tr><td colspan="6" class="muted">还没有改进建议，欢迎提交第一条</td></tr>';
     bindLongToggles($('requestTable'));
     $('requestTable').querySelectorAll('button[data-resolve]').forEach((b) => {
-      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); } };
+      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); } };
     });
     // 激活：验证已解决的建议未实际解决时，退回未解决态，按钮与状态恢复一致
     $('requestTable').querySelectorAll('button[data-activate]').forEach((b) => {
-      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.activate}/activate`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); } };
+      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.activate}/activate`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); } };
     });
     $('requestTable').querySelectorAll('button[data-edit]').forEach((b) => {
       b.onclick = () => enterReqEdit(b.dataset.edit);
     });
     $('requestTable').querySelectorAll('button[data-del-req]').forEach((b) => {
       b.onclick = async () => {
-        if (!confirm('确定删除这条建议？')) return;
-        try { await api(`/api/requests/${b.dataset.delReq}/delete`, 'POST', {}); await loadRequests(); } catch (e) { alert(e.message); }
+        if (!await uiConfirm('确定删除这条建议？', { danger: true, title: '删除建议' })) return;
+        try { await api(`/api/requests/${b.dataset.delReq}/delete`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); }
       };
     });
+    pagerUI('requests', $('requestTable').closest('.table-wrap'), loadRequests, '条建议');
   } catch (e) { $('requestTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
 // ---------- 目标看板：完成率 / 连续打卡 / 预计完成日 / 提前或拖后 / 配色 / 移动顺序 ----------
 function renderGoalBoard() {
-  const goals = state.goals || [];
-  $('goalBoard').innerHTML = goals.length ? goals.map((g, i) => {
+  // 目标看板按计划创建时间倒序；关联计划里的 created_at 作为排序依据
+  const goals = byRecent((state.goals || []).map((g) => ({ ...g, createdAt: planOf(g.planId)?.created_at })));
+  const pg = pageSlice('goals', goals);
+  $('goalBoard').innerHTML = pg.items.length ? pg.items.map((g, i) => {
     const finish = g.finishDelta == null ? '' : g.finishDelta > 0
       ? `<span class="goal-finish ahead">提前 ${g.finishDelta} 天完成</span>`
       : g.finishDelta < 0 ? `<span class="goal-finish late">拖后 ${-g.finishDelta} 天完成</span>`
         : '<span class="goal-finish ontime">按截止日完成</span>';
     const total = g.goalTotal ? `${g.done}/${g.goalTotal} ${esc(g.goalUnit || '')}` : `${g.done}/${g.total}`;
     return `<div class="goal-card c-${esc(g.color)}" data-goal="${esc(g.planId)}">
-      <div class="goal-top"><span class="goal-no">${String(i + 1).padStart(2, '0')}</span>
+      <div class="goal-top"><span class="goal-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
         <div class="goal-name"><b>${esc(g.title)}</b>${priorityTag(g.priority)}</div>
         <div class="goal-mv"><button data-goal-move="up" data-goal-id="${esc(g.planId)}" title="上移">↑</button><button data-goal-move="down" data-goal-id="${esc(g.planId)}" title="下移">↓</button></div>
       </div>
@@ -807,20 +952,20 @@ function renderGoalBoard() {
   $('goalBoard').querySelectorAll('button[data-goal-move]').forEach((b) => {
     b.onclick = async () => {
       try { await api(`/api/plans/${b.dataset.goalId}/move`, 'POST', { direction: b.dataset.goalMove }); await load(); }
-      catch (e) { alert(e.message); }
+      catch (e) { uiAlert(e.message); }
     };
   });
   $('goalBoard').querySelectorAll('button[data-goal-adjust]').forEach((b) => {
     b.onclick = async () => {
       const g = (state.goals || []).find((x) => x.planId === b.dataset.goalAdjust);
       if (!g) return;
-      const v = prompt('新的截止日（YYYY-MM-DD）：', g.dueDate || localDay());
+      const v = await uiPrompt('新的截止日', g.dueDate || localDay(), dateInputOpt('调整截止日'));
       if (!v) return;
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) { alert('日期格式应为 YYYY-MM-DD'); return; }
       try { await api(`/api/plans/${b.dataset.goalAdjust}/meta`, 'POST', { targetDate: `${v}T18:00` }); await load(); }
-      catch (e) { alert(e.message); }
+      catch (e) { uiAlert(e.message); }
     };
   });
+  pagerUI('goals', $('goalBoard'), renderGoalBoard, '个目标');
 }
 
 // ---------- 周报：周一到周日汇总 + 上周同口径环比 + 历史周 + 四栏 + 一键生成文本 ----------
@@ -851,7 +996,7 @@ async function loadWeekly(week) {
     state.weekly = await api(`/api/weekly?week=${encodeURIComponent(week)}`);
     $('weeklyText').hidden = true;
     renderWeekly();
-  } catch (e) { alert(e.message); }
+  } catch (e) { uiAlert(e.message); }
 }
 
 async function load() {
@@ -864,7 +1009,7 @@ async function load() {
     renderGoalBoard(); renderWeekly();
     // 操作后数据刷新仍停留在用户正在查看的历史周，不跳回本周
     if (weeklyWeek && state.weekly && state.weekly.weekStart !== weeklyWeek) await loadWeekly(weeklyWeek);
-  } catch (e) { alert(e.message); }
+  } catch (e) { uiAlert(e.message); }
 }
 
 // ---------- 认证：启动态 → 登录 / 注册 / 忘记密码三视图 ----------
@@ -924,7 +1069,7 @@ $('forgotSubmit').onclick = async () => {
         username, captchaId: $('forgotCaptchaImg').dataset.id, captchaText: $('forgotCaptcha').value
       });
       $('forgotCaptcha').value = '';
-      alert(r.message || '重置密码请求已推送给管理员，请等待处理。');
+      uiAlert(r.message || '重置密码请求已推送给管理员，请等待处理。');
       switchAuth('login');
     } catch (e) {
       $('forgotErr').textContent = /not found|404/i.test(e.message)
@@ -985,7 +1130,7 @@ $('saveNicknameBtn').onclick = async () => {
     const r = await api('/api/account/nickname', 'POST', { nickname: $('profileNickname').value.trim() });
     state.account.nickname = r.nickname;
     $('profileErr').textContent = '';
-    alert('昵称已更新');
+    uiAlert('昵称已更新');
   } catch (e) { $('profileErr').textContent = e.message; }
 };
 $('openPwdBtn').onclick = () => { $('pwdBox').hidden = false; refreshCaptcha('profile'); };
@@ -1000,7 +1145,7 @@ $('changePwdBtn').onclick = async () => {
     $('profileNewPwd').value = ''; $('profileConfirmPwd').value = ''; $('profileCaptcha').value = '';
     $('profileErr').textContent = ''; $('pwdBox').hidden = true;
     closeProfileView();
-    alert('密码已修改，下次登录请用新密码');
+    uiAlert('密码已修改，下次登录请用新密码');
   } catch (e) { $('profileErr').textContent = e.message; refreshCaptcha('profile'); }
 };
 $('logoutBtn').onclick = async () => {
@@ -1073,7 +1218,7 @@ const dueIsoFromDay = (day) => `${day}T10:00:00.000Z`;
 $('planForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const startDay = $('planStart').value, endDay = $('planEnd').value;
-  if (startDay && endDay && endDay < startDay) { alert('截止日不能早于开始日'); return; }
+  if (startDay && endDay && endDay < startDay) { uiAlert('截止日不能早于开始日'); return; }
   try {
     await api('/api/plans', 'POST', {
       title: $('planTitle').value, priority: $('planPriority').value, color: $('planColor').value,
@@ -1084,7 +1229,7 @@ $('planForm').addEventListener('submit', async (e) => {
     $('planTitle').value = ''; $('planGoalTotal').value = ''; $('planGoalUnit').value = '';
     toggleForm($('planForm'), $('addPlanBtn'), '+ 新建计划', '收起表单');
     await load();
-  } catch (err) { alert(err.message); }
+  } catch (err) { uiAlert(err.message); }
 });
 $('taskForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1103,18 +1248,18 @@ $('taskForm').addEventListener('submit', async (e) => {
     toggleForm($('taskForm'), $('addTaskBtn'), '+ 新建任务', '收起表单');
     currentTaskId = r.id;
     await load();
-  } catch (err) { alert(err.message); }
+  } catch (err) { uiAlert(err.message); }
 });
 document.querySelectorAll('.controls button').forEach((b) => {
   b.onclick = async () => {
     const id = currentTaskId;
-    if (!id) { alert('请先从上方任务列表选择任务'); return; }
+    if (!id) { uiAlert('请先从上方任务列表选择任务'); return; }
     try {
       const result = await api(`/api/tasks/${id}/${b.dataset.act}`, 'POST', {});
       if (b.dataset.act === 'complete') summaryCache[id] = result.summary;
       if (b.dataset.act === 'void') currentTaskId = null;
       await load();
-    } catch (err) { alert(err.message); }
+    } catch (err) { uiAlert(err.message); }
   };
 });
 $('backlogForm').addEventListener('submit', async (e) => {
@@ -1123,22 +1268,22 @@ $('backlogForm').addEventListener('submit', async (e) => {
     await api('/api/backlog', 'POST', { title: $('backlogTitle').value, urgency: $('backlogUrgency').value, priority: $('backlogPriority').value, notes: $('backlogNotes').value, desiredOutcome: $('backlogOutcome').value });
     $('backlogTitle').value = ''; $('backlogNotes').value = ''; $('backlogOutcome').value = '';
     await load();
-  } catch (err) { alert(err.message); }
+  } catch (err) { uiAlert(err.message); }
 });
 // 提交 / 保存建议：按钮立即进入"提交中…"并禁用，配合后端 60 秒幂等，杜绝卡顿时多点产生两条数据
 $('requestForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const description = $('reqDescription').value.trim();
   const expected = $('reqExpected').value.trim();
-  if (description.length < 4 || description.length > 2000) { alert('问题描述需为 4–2000 字'); return; }
-  if (expected.length > 2000) { alert('期望结果不能超过 2000 字'); return; }
+  if (description.length < 4 || description.length > 2000) { uiAlert('问题描述需为 4–2000 字'); return; }
+  if (expected.length > 2000) { uiAlert('期望结果不能超过 2000 字'); return; }
   try {
     await withLoading($('reqSubmit'), editingReqId ? '保存中…' : '提交中…', () => editingReqId
       ? api(`/api/requests/${editingReqId}/update`, 'POST', { description, expected })
       : api('/api/requests', 'POST', { description, expected }));
     exitReqEdit();
     await loadRequests();
-  } catch (err) { alert(err.message); }
+  } catch (err) { uiAlert(err.message); }
 });
 $('cancelEditReq').onclick = exitReqEdit;
 $('refreshRequests').onclick = () => loadRequests();
@@ -1151,7 +1296,7 @@ $('poolFilters').querySelectorAll('button[data-pool-filter]').forEach((btn) => {
 });
 $('refreshUsers').onclick = loadUsers;
 $('refreshResetReq').onclick = loadResetRequests;
-$('refreshSuggestions').onclick = async () => { try { await api('/api/suggestions/refresh', 'POST', {}); await load(); } catch (e) { alert(e.message); } };
+$('refreshSuggestions').onclick = async () => { try { await api('/api/suggestions/refresh', 'POST', {}); await load(); } catch (e) { uiAlert(e.message); } };
 $('planSort').onchange = renderPlans;
 $('taskSort').onchange = renderTaskList;
 // 周报：历史周切换、四栏保存、一键生成含环比与四栏的周报文本
@@ -1165,8 +1310,8 @@ $('saveWeekly').onclick = async () => {
       try: $('weekTry').value, next: $('weekNext').value
     });
     renderWeekly();
-    alert('周报已保存');
-  } catch (e) { alert(e.message); }
+    uiAlert('周报已保存');
+  } catch (e) { uiAlert(e.message); }
 };
 $('genWeeklyText').onclick = async () => {
   const week = state.weekly?.weekStart || localDay();
@@ -1179,7 +1324,7 @@ $('genWeeklyText').onclick = async () => {
     $('weeklyText').hidden = false;
     if (navigator.clipboard?.writeText) navigator.clipboard.writeText(state.weekly.text || '').catch(() => {});
     $('weeklyText').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-  } catch (e) { alert(e.message); }
+  } catch (e) { uiAlert(e.message); }
 };
 (function () {
   const day = localDay();
@@ -1204,34 +1349,36 @@ setInterval(() => { if (!$('appMain').hidden && currentTaskId) renderExecution()
 async function loadBackups() {
   try {
     const list = await api('/api/backups');
-    $('backupList').innerHTML = list.map((b) => `<div class="item"><div>${esc(fmtTime(b.createdAt))} <span class="muted">· ${(b.size / 1024).toFixed(1)} KB</span></div><div class="item-actions"><button data-restore="${esc(b.name)}">恢复到此备份</button></div></div>`).join('') || '<div class="muted">暂无备份</div>';
+    const pg = pageSlice('backups', byRecent(list));
+    $('backupList').innerHTML = pg.items.map((b) => `<div class="item"><div>${esc(fmtTime(b.createdAt))} <span class="muted">· ${(b.size / 1024).toFixed(1)} KB</span></div><div class="item-actions"><button data-restore="${esc(b.name)}">恢复到此备份</button></div></div>`).join('') || '<div class="muted">暂无备份</div>';
     $('backupList').querySelectorAll('button[data-restore]').forEach((btn) => {
       btn.onclick = async () => {
-        if (!confirm('恢复后当前数据会被该备份覆盖（恢复前会先自动备份当前状态）。确定恢复？')) return;
-        try { await api('/api/restore', 'POST', { name: btn.dataset.restore }); await enterApp(); alert('已恢复'); } catch (e) { alert(e.message); }
+        if (!await uiConfirm('恢复后当前数据会被该备份覆盖（恢复前会先自动备份当前状态）。确定恢复？', { title: '恢复备份' })) return;
+        try { await api('/api/restore', 'POST', { name: btn.dataset.restore }); await enterApp(); uiAlert('已恢复'); } catch (e) { uiAlert(e.message); }
       };
     });
+    pagerUI('backups', $('backupList'), loadBackups, '份备份');
   } catch { /* guarded */ }
 }
 $('exportBtn').onclick = async () => {
   const pwd = $('exportPwd').value;
-  if (pwd.length < 6) { alert('备份密码至少 6 位'); return; }
+  if (pwd.length < 6) { uiAlert('备份密码至少 6 位'); return; }
   try {
     const r = await api('/api/export', 'POST', { password: pwd });
     const blob = new Blob([JSON.stringify(r.blob)], { type: 'application/json' });
     const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = `plan-timer-backup-${r.exportedAt.slice(0, 10)}.json`; a.click(); URL.revokeObjectURL(a.href);
-    alert('已导出加密备份，请妥善保存文件和密码');
-  } catch (e) { alert(e.message); }
+    uiAlert('已导出加密备份，请妥善保存文件和密码');
+  } catch (e) { uiAlert(e.message); }
 };
 $('importBtn').onclick = async () => {
   const file = $('importFile').files[0];
-  if (!file) { alert('请先选择备份文件'); return; }
+  if (!file) { uiAlert('请先选择备份文件'); return; }
   try {
     const r = await api('/api/import', 'POST', { blob: JSON.parse(await file.text()), password: $('importPwd').value, mode: $('importMode').value });
-    await enterApp(); alert(`导入完成：${Object.entries(r.counts).map(([k, v]) => `${k} ${v} 条`).join('，')}`);
-  } catch (e) { alert(e.message); }
+    await enterApp(); uiAlert(`导入完成：${Object.entries(r.counts).map(([k, v]) => `${k} ${v} 条`).join('，')}`);
+  } catch (e) { uiAlert(e.message); }
 };
-$('backupNow').onclick = async () => { try { await api('/api/backup', 'POST', {}); await loadBackups(); alert('已生成备份'); } catch (e) { alert(e.message); } };
+$('backupNow').onclick = async () => { try { await api('/api/backup', 'POST', {}); await loadBackups(); uiAlert('已生成备份'); } catch (e) { uiAlert(e.message); } };
 
 // ---------- 登录日志 / 操作日志（仅管理员） ----------
 const EVENT_NAMES = {
@@ -1247,13 +1394,16 @@ async function loadLogs() {
   const all = $('logAll').checked ? '&scope=all' : '';
   try {
     const r = await api(`/api/logs/events?category=${logCategory}${all}`);
-    $('logTable').innerHTML = r.items.length
-      ? r.items.map((x) => `<tr><td class="mono">${esc(fmtTime(x.createdAt))}</td><td>${esc(x.username || '—')}</td><td>${esc(EVENT_NAMES[x.event] || x.event)}</td><td class="muted">${esc(x.detail || '')}</td><td class="mono">${esc(x.ip || '')}</td></tr>`).join('')
+    const pg = pageSlice('logs', byRecent(r.items));
+    $('logTable').innerHTML = pg.items.length
+      ? pg.items.map((x) => `<tr><td class="mono">${esc(fmtTime(x.createdAt))}</td><td>${esc(x.username || '—')}</td><td>${esc(EVENT_NAMES[x.event] || x.event)}</td><td class="muted">${esc(x.detail || '')}</td><td class="mono">${esc(x.ip || '')}</td></tr>`).join('')
       : '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+    pagerUI('logs', $('logTable').closest('.table-wrap'), loadLogs, '条记录');
   } catch (e) { $('logTable').innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`; }
 }
 function switchLogTab(cat) {
   logCategory = cat;
+  pageState.logs = 1;
   $('logTabLogin').classList.toggle('active', cat === 'login');
   $('logTabOperation').classList.toggle('active', cat === 'operation');
   loadLogs();
@@ -1323,21 +1473,33 @@ async function enterApp() {
 
 // 启动：先显示品牌启动态，确认会话后再切到对应界面，已登录刷新不会闪出登录页
 (async () => {
-  try {
-    // 首次冷启动可能要完成 D1 建表 / 补列 / 双向回补，给会话探测更长的等待窗口，
-    // 避免边缘实例刚起来时把正常的启动误判成「请求超时」。
-    const s = await api('/api/auth/state', 'GET', null, 30000);
-    if (!s.authenticated || s.locked) { showAuth(); return; }
-    state.account = { ...s };
-    await enterApp();
-  } catch (e) { showAuth(e.message); }
+  let lastErr = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      // 首次冷启动可能要完成 D1 建表 / 补列 / 双向回补，给会话探测更长的等待窗口；
+      // 手机端边缘网络抖动时再自动重试，不把一次超时直接变成「加载失败」。
+      const s = await api('/api/auth/state', 'GET', null, 30000);
+      if (!s.authenticated || s.locked) { showAuth(); return; }
+      state.account = { ...s };
+      await enterApp();
+      return;
+    } catch (e) {
+      lastErr = e;
+      if (i < 2) await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
+    }
+  }
+  showAuth(lastErr?.message || '');
 })();
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e) => {
-    if (e.data && e.data.type === 'SW_UPDATED' && !sessionStorage.getItem('pt_sw_reloaded')) {
-      sessionStorage.setItem('pt_sw_reloaded', '1'); location.reload();
-    }
+    if (!e.data || e.data.type !== 'SW_UPDATED') return;
+    // 首次安装不刷新：页面本身就是最新网络资源，手机端额外 reload 会和冷启动叠加，
+    // 造成反复出现「重新加载 / 清缓存」提示。仅版本升级且已有控制器时刷新一次。
+    if (!navigator.serviceWorker.controller) return;
+    if (sessionStorage.getItem('pt_sw_reloaded') === e.data.version) return;
+    sessionStorage.setItem('pt_sw_reloaded', e.data.version);
+    location.reload();
   });
   window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').then((reg) => reg.update()).catch(() => {}); });
 }

@@ -1250,13 +1250,13 @@ async function handle(req, res) {
   // ---------- 维护模块：用户列表 / 管理员权限 / 重置密码（仅管理员） ----------
   if (method === 'GET' && p === '/api/admin/users') {
     if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
-    const rows = db.prepare(`SELECT a.user_id, a.username, COALESCE(NULLIF(pr.nickname,''), a.username) AS nickname,
+    const rows = db.prepare(`SELECT a.user_id, a.username, a.created_at, COALESCE(NULLIF(pr.nickname,''), a.username) AS nickname,
       COALESCE(pr.role,'user') AS role, pr.last_login_at
-      FROM accounts a LEFT JOIN user_profiles pr ON pr.user_id = a.user_id ORDER BY a.created_at`).all();
+      FROM accounts a LEFT JOIN user_profiles pr ON pr.user_id = a.user_id ORDER BY a.created_at DESC`).all();
     return send(res, 200, rows.map((r, i) => ({
       no: i + 1, userId: r.user_id, username: r.username, nickname: r.nickname,
       role: isSuper(r.user_id) ? 'admin' : r.role,
-      lastLoginAt: r.last_login_at || null, isSuper: isSuper(r.user_id),
+      createdAt: r.created_at || null, lastLoginAt: r.last_login_at || null, isSuper: isSuper(r.user_id),
       // 删除权限仅超级账号拥有，且不可删除自己或另一个超级账号
       canDelete: isSuper(uid) && !isSuper(r.user_id) && r.user_id !== uid
     })));

@@ -1,10 +1,10 @@
 // 【模块：Service Worker】PWA 离线外壳。网络优先、离线回退缓存；
 // /api/* 永不缓存，避免验证码与业务数据被旧响应污染。版本升级时通知页面刷新。
-// 页面资源带版本号（?v=20），离线回退用 ignoreSearch 匹配无版本号的外壳缓存，
+// 页面资源带版本号（?v=21），离线回退用 ignoreSearch 匹配无版本号的外壳缓存，
 // 避免网络抖动时只回 HTML、样式与脚本 404，导致页面永久停在启动态。
-const CACHE = 'plan-timer-v20';
+const CACHE = 'plan-timer-v21';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
-const VERSIONED = ['/styles.css?v=20', '/app.js?v=20'];
+const VERSIONED = ['/styles.css?v=21', '/app.js?v=21'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -18,14 +18,17 @@ self.addEventListener('install', (event) => {
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim())
-      .then(async () => {
-        // 通知所有页面有新版本，让前端自动刷新一次以加载最新代码
+    caches.keys().then(async (keys) => {
+      const old = keys.filter((k) => k !== CACHE);
+      await Promise.all(old.map((k) => caches.delete(k)));
+      await self.clients.claim();
+      // 只在版本升级（存在旧缓存）时通知页面刷新；首次安装不触发 reload，
+      // 避免手机端首次打开链接被额外刷新一次，与冷启动叠加后卡在启动态。
+      if (old.length) {
         const clients = await self.clients.matchAll({ type: 'window' });
-        for (const c of clients) c.postMessage({ type: 'SW_UPDATED' });
-      })
+        for (const c of clients) c.postMessage({ type: 'SW_UPDATED', version: CACHE });
+      }
+    })
   );
 });
 

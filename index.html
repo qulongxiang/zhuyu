@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=20" />
+  <link rel="stylesheet" href="/styles.css?v=21" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -31,32 +31,47 @@
   <script>
   (function () {
     window.__PT_BOOT_OK__ = false;
-    function fail(soft) {
-      var b = document.getElementById('bootScreen');
-      if (!b || b.hidden || window.__PT_BOOT_OK__) return;
-      b.innerHTML = '<div class="boot-inner"><span class="boot-mark">序</span><div class="boot-name">明序</div>'
-        + (soft
-          ? '<p class="boot-err">还在整理你的计划，首次打开会稍慢一些。</p><p class="boot-hint">请稍候；若长时间没有变化，可点下方重试。</p>'
-          : '<p class="boot-err">页面资源加载失败，通常是网络或代理暂时不可用。</p><p class="boot-hint">请检查网络后重试；若反复出现，可清除站点缓存。</p>')
-        + '<div class="boot-btns"><button type="button" id="bootRetry">重新加载</button>'
-        + '<button type="button" id="bootClean">清除缓存并重试</button></div></div>';
+    var coreFailed = 0;
+    function boot() { return document.getElementById('bootScreen'); }
+    function alive() { var b = boot(); return b && !b.hidden && !window.__PT_BOOT_OK__; }
+    // 手机端常见：图标 / manifest / 平台统计脚本被拦或超时，不应误判为启动失败。
+    // 只把 /app.js 与 /styles.css 视作核心资源。
+    function coreUrl(t) {
+      var u = String((t && (t.src || t.href)) || '');
+      return /\/app\.js(\?|$)/.test(u) ? u : /\/styles\.css(\?|$)/.test(u) ? u : '';
+    }
+    // 超时只更新提示文案，绝不弹「重新加载 / 清缓存」阻断入口；界面由 app.js 拿到会话后自行切换。
+    function soft(msg) { if (!alive()) return; var tip = boot().querySelector('.boot-tip'); if (tip) tip.textContent = msg; }
+    function fail() {
+      if (!alive()) return;
+      boot().innerHTML = '<div class="boot-inner"><span class="boot-mark">序</span><div class="boot-name">明序</div>'
+        + '<p class="boot-err">页面核心资源加载失败。</p><p class="boot-hint">请检查网络后点下方按钮重试。</p>'
+        + '<div class="boot-btns"><button type="button" id="bootRetry">重新加载</button></div></div>';
       document.getElementById('bootRetry').onclick = function () { location.reload(); };
-      document.getElementById('bootClean').onclick = function () {
-        if (window.caches) caches.keys().then(function (ks) {
-          return Promise.all(ks.map(function (k) { return caches.delete(k); }));
-        }).catch(function () {});
-        if (navigator.serviceWorker) navigator.serviceWorker.getRegistrations().then(function (rs) {
-          rs.forEach(function (r) { r.unregister(); });
-        }).catch(function () {});
-        setTimeout(function () { location.reload(); }, 500);
-      };
     }
     window.addEventListener('error', function (e) {
       var t = e && e.target;
-      if (t && (t.tagName === 'SCRIPT' || t.tagName === 'LINK')) setTimeout(function () { fail(false); }, 1500);
+      if (!t || (t.tagName !== 'SCRIPT' && t.tagName !== 'LINK')) return;
+      var url = coreUrl(t);
+      if (!url) return; // 非核心资源失败忽略
+      coreFailed++;
+      if (coreFailed === 1) {
+        // 首次失败先自动重试一次，避免移动网络抖动直接把正常启动判成失败
+        setTimeout(function () {
+          if (!alive()) return;
+          var base = url.split('?')[0] + '?v=21&retry=1';
+          var el;
+          if (t.tagName === 'SCRIPT') { el = document.createElement('script'); el.src = base; }
+          else { el = document.createElement('link'); el.rel = 'stylesheet'; el.href = base; }
+          el.onerror = function () { setTimeout(fail, 800); };
+          document.head.appendChild(el);
+        }, 600);
+        return;
+      }
+      setTimeout(fail, 1200);
     }, true);
-    // 冷启动要建表 / 补列 / 双向回补，给到 20 秒；超时只是温和提示，不伪装成资源失败
-    setTimeout(function () { fail(true); }, 20000);
+    setTimeout(function () { soft('还在整理你的计划，请稍候…'); }, 15000);
+    setTimeout(function () { soft('网络稍慢，仍在加载中…'); }, 30000);
   })();
   </script>
 
@@ -130,12 +145,23 @@
   </header>
 
   <!-- 分组菜单：同类模块收进同一菜单；窄屏切换成底部 Tab -->
-  <nav class="side-nav" id="sideNav" hidden aria-label="模块菜单"></nav>
-  <div class="mobile-tabs" id="mobileTabs" hidden aria-label="模块菜单"></div>
+  <nav class="side-nav" id="sideNav" hidden aria-label="主菜单"></nav>
+  <div class="mobile-tabs" id="mobileTabs" hidden aria-label="主菜单"></div>
 
   <!-- 全局遮罩：所有提交 / 写操作期间显示，杜绝「点了没反应」的卡顿感 -->
   <div id="globalMask" class="global-mask" hidden aria-live="polite">
     <div class="mask-card"><span class="mask-spin" aria-hidden="true"></span><span id="maskText">处理中…</span></div>
+  </div>
+
+  <!-- 统一询问 / 提示弹窗：始终居中，替代浏览器原生 confirm / alert / prompt -->
+  <div id="uiModal" class="modal-layer" hidden role="dialog" aria-modal="true" aria-labelledby="uiModalTitle">
+    <div class="modal-box">
+      <div class="modal-head"><span id="uiModalIco" class="modal-ico">?</span><h3 id="uiModalTitle">确认操作</h3></div>
+      <p id="uiModalText" class="modal-text"></p>
+      <input id="uiModalInput" class="modal-input" hidden />
+      <p id="uiModalErr" class="modal-err" hidden></p>
+      <div class="modal-actions"><button type="button" id="uiModalCancel" class="ghost">取消</button><button type="button" id="uiModalOk" class="primary">确定</button></div>
+    </div>
   </div>
 
   <main id="appMain" hidden>
@@ -210,7 +236,7 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>计划</h2><span class="panel-caption">名称、优先级、开始日、截止日、配色</span></div></div>
         <div class="head-tools">
-          <select id="planSort" class="mini-select"><option value="custom">自定义顺序</option><option value="priority">按优先级</option></select>
+          <select id="planSort" class="mini-select"><option value="time">最新时间</option><option value="priority">按优先级</option><option value="custom">自定义顺序</option></select>
           <button id="addPlanBtn" class="btn-add" aria-expanded="false">+ 新建计划</button>
         </div>
       </div>
@@ -239,7 +265,7 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>任务</h2><span class="panel-caption">按截止日排进今日清单，可拆分步完成</span></div></div>
         <div class="head-tools">
-          <select id="taskSort" class="mini-select"><option value="custom">自定义顺序</option><option value="priority">按优先级</option></select>
+          <select id="taskSort" class="mini-select"><option value="time">最新时间</option><option value="priority">按优先级</option><option value="custom">自定义顺序</option></select>
           <button id="addTaskBtn" class="btn-add" aria-expanded="false">+ 新建任务</button>
         </div>
       </div>
@@ -299,7 +325,7 @@
       <div id="suggestionList" class="cards"></div>
     </section>
 
-    <!-- ④ 复盘：周报 + 日志 + 功能改进 -->
+    <!-- ④ 复盘：周报 + 功能改进 -->
     <section class="panel" id="weeklySection" data-group="review">
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>周报</h2><span class="panel-caption">周一到周日汇总，附上周同口径环比</span></div></div>
@@ -319,19 +345,6 @@
       <pre id="weeklyText" class="weekly-text" hidden></pre>
     </section>
 
-    <section class="panel" id="logSection" data-group="review" hidden>
-      <div class="panel-head">
-        <div class="panel-heading"><i class="panel-bar"></i><div><h2>日志</h2><span class="panel-caption">登录与操作留痕</span></div></div>
-        <div class="head-tools">
-          <button id="logTabLogin" class="btn-ghost small active">登录日志</button>
-          <button id="logTabOperation" class="btn-ghost small">操作日志</button>
-          <button id="logRefresh" class="btn-ghost small">刷新</button>
-          <label id="logAllWrap" class="log-all" hidden><input type="checkbox" id="logAll" /> 全部账号</label>
-        </div>
-      </div>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>账号</th><th>事件</th><th>详情</th><th>IP</th></tr></thead><tbody id="logTable"></tbody></table></div>
-    </section>
-
     <section class="panel" id="requestSection" data-group="review">
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>功能改进</h2><span class="panel-caption">全员可见，仅提交人可修改</span></div></div>
@@ -348,7 +361,7 @@
       </table></div>
     </section>
 
-    <!-- ⑤ 管理：个人中心 + 用户管理 + 数据安全 -->
+    <!-- ⑤ 管理：个人中心 + 用户管理 + 日志 + 数据安全 -->
     <section class="panel profile-panel" id="profileSection" data-group="manage" hidden>
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>个人中心</h2><span class="panel-caption">账号信息与安全设置</span></div></div>
@@ -402,6 +415,19 @@
       <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>最近登录</th><th>权限</th><th>操作</th></tr></thead><tbody id="userTable"></tbody></table></div>
     </section>
 
+    <section class="panel" id="logSection" data-group="manage" hidden>
+      <div class="panel-head">
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>日志</h2><span class="panel-caption">登录与操作留痕，按最新时间排列</span></div></div>
+        <div class="head-tools">
+          <button id="logTabLogin" class="btn-ghost small active">登录日志</button>
+          <button id="logTabOperation" class="btn-ghost small">操作日志</button>
+          <button id="logRefresh" class="btn-ghost small">刷新</button>
+          <label id="logAllWrap" class="log-all" hidden><input type="checkbox" id="logAll" /> 全部账号</label>
+        </div>
+      </div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>时间</th><th>账号</th><th>事件</th><th>详情</th><th>IP</th></tr></thead><tbody id="logTable"></tbody></table></div>
+    </section>
+
     <section class="panel" id="securitySection" data-group="manage">
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>数据安全</h2><span class="panel-caption">加密存储，可导出备份</span></div><span id="securityStatus" class="status-chip">检查中…</span></div>
@@ -415,6 +441,6 @@
 
   </main>
 
-  <script src="/app.js?v=20"></script>
+  <script src="/app.js?v=21"></script>
 </body>
 </html>
