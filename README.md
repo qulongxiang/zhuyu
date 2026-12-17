@@ -100,6 +100,16 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 - **交互反馈**：`globalMask` 全局遮罩覆盖所有非 GET 请求，并发按计数收敛；执行台直接列出可执行任务；任务列表提供「开始」按钮直接控制开始，取消「选中」功能；计划模块删除「类型」并调整字段顺序；资源版本 `?v=20` / `plan-timer-v20`。
 - **冷启动韧性**：整个 D1 初始化链路全部批量化 —— `SCHEMA_SQL` 30 条建表 / 建索引一次 `conn.batch()`、`D1_ENSURE_COLUMNS` 的 9 次 `PRAGMA` 一次批量查询后一次性 `ALTER`、`resyncBothWays()` 的 20 张表一次批量 `SELECT`、DO→D1 跨表合并后按 200 条 `conn.batch()` 提交；每处都保留逐条降级路径，DDL / 幂等语义与 `INSERT OR IGNORE` 不变。启动会话探测超时放宽到 30 秒，启动看门狗 20 秒超时只给温和提示、资源真正加载失败才报错误（对应 CSP 双 sha256 哈希已同步到 `_headers` / `compat.js` / `plan-timer/hardening.js`）。线上首请求尖峰由 13~16 秒降到 1~2.8 秒。
 
+### v21：列表分页、居中弹窗与移动端启动（模块备注）
+
+- **日志归管理菜单**：`logSection` 的 `data-group` 由 `review` 改为 `manage`，`applyMenu()` 的权限收敛同步调整；复盘菜单只留周报与功能改进，管理菜单含个人中心 / 用户管理 / 日志 / 数据安全。
+- **全列表分页与时间排序**：`PAGE_SIZE = 10`、`pageSlice()` / `pagerUI()` 统一接入 12 个列表（计划、任务、执行台、目标看板、预备池、规划建议、今日清单、登录与操作日志、功能改进、全部用户、重置密码请求、自动备份）；超出 10 条才显示首页 / 上页 / 页码 / 下页 / 末页，翻页只重渲染当前列表不改数据。`byRecent()` 按 `created_at` / `createdAt` 等时间字段稳定倒序，计划与任务新增「最新时间」排序项并设为默认（保留「按优先级」「自定义顺序」），后端 `/api/admin/users` 改 `ORDER BY a.created_at DESC` 并返回 `createdAt`。执行台保留「执行中优先」、今日清单保留「漏打卡置顶 / 逾期靠前」的业务顺序。
+- **侧栏品牌化**：顶部改为「明序计划台」品牌标题（`side-brand`），去掉「模块菜单」小字与侧栏底部的品牌行；窄屏底部 Tab 不变。
+- **统一居中询问框**：`openUiModal()` / `uiConfirm()` / `uiAlert()` / `uiPrompt()` 取代全部 `confirm` / `alert` / `prompt`（9 + 52 + 2 处），`modal-layer` 固定定位且始终居中，入场只用透明度不做位移；删除类操作用红色主按钮并带语义标题，ESC / 点遮罩 / 取消均可关闭，日期输入改为 `type=date` 且格式内置校验。
+- **手机端首次直达登录页**：启动看门狗只把 `/app.js` 与 `/styles.css` 当作核心资源（图标 / manifest / 平台统计脚本失败不再误判），核心资源首次失败先自动重试一次，超时只更新「还在整理你的计划」文案、不再弹「重新加载 / 清除缓存」阻断入口；会话探测失败自动重试 2 次；Service Worker 仅在版本升级时通知刷新，首次安装不额外 `reload`，避免与冷启动叠加。
+- **版本与 CSP**：资源 `?v=21` / `plan-timer-v21`；内联看门狗改后重算双 sha256（CRLF `sha256-492EZL7OgPqXqHhM6FctDlvcGdOvqnQGZZL9QsCxC98=`、LF `sha256-1isAmhA/swRGeD0Qz3SkLF2s9rGXFBOG1RMAJ5/MPlA=`），同步 `public/_headers`、`src/worker/compat.js`、`plan-timer/hardening.js`。
+- **验收**：本地 Chrome CDP 32/32、线上 Chrome CDP 21/21、本地 / 线上 API 各 18/18、`npm run check` 通过；线上 `app.js` / `styles.css` / `sw.js` 与本地 MD5 一致，新 CSP 哈希生效；1280px 与 375px 无横向溢出，无我方代码的 JS 异常或 CSP 违规。
+
 ### 账号、权限与协作模块
 
 - **注册 / 登录**：默认登录页；点「注册账号」切到注册页，此时登录按钮消失。注册需账号（2–40 位中文 / 字母 / 数字 / 下划线）、昵称（1–24 位、禁特殊符号）、密码（8–128 位、须含字母和数字、无空格）、确认密码与验证码，前后端双重格式校验，重名返回 409，成功后自动登录。
