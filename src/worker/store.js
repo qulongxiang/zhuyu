@@ -38,28 +38,43 @@ const d1 = () => env.DB || null;
 // 性能要点：D1 与 DO 分属不同绑定，逐行 await 会产生上千次跨绑定往返，
 // 冷启动可能拖到几十秒；因此 D1→DO 每表只查一次、DO→D1 按批 batch 提交。
 async function resyncBothWays(conn) {
-  // D1 → DO：每表一次查询，本地同步 INSERT OR IGNORE（不产生镜像写）
-  for (const t of DB_TABLES) {
+  // D1 → DO：20 张表一次 batch 取回，避免每张表一次跨绑定往返
+  let results = [];
+  try {
+    results = await conn.batch(DB_TABLES.map((t) => conn.prepare(`SELECT * FROM ${t}`)));
+  } catch (e) {
+    console.error('[D1→DO 批量查询失败，逐表重试]', String(e));
+    for (const t of DB_TABLES) {
+      try { results.push(await conn.prepare(`SELECT * FROM ${t}`).all()); }
+      catch (e2) { console.error('[D1→DO 回补]', t, String(e2)); results.push(null); }
+    }
+  }
+  DB_TABLES.forEach((t, i) => {
     try {
-      const r = await conn.prepare(`SELECT * FROM ${t}`).all();
-      for (const row of r.results || []) {
+      for (const row of results[i]?.results || []) {
         const u = insertIgnoreSql(t, row);
         db.prepare(u.query).run(...u.args);
       }
     } catch (e) { console.error('[D1→DO 回补]', t, String(e)); }
-  }
+  });
   db.clearWrites(); // 回补语句本身不重复镜像
-  // DO → D1：补 D1 缺的行，按 200 条一组批量提交
+  // DO → D1：跨表合并后按 200 条一组批量提交，通常只需 1~3 次往返
+  const stmts = [];
   for (const t of DB_TABLES) {
     try {
-      const stmts = db.prepare(`SELECT * FROM ${t}`).all().map((row) => {
+      for (const row of db.prepare(`SELECT * FROM ${t}`).all()) {
         const u = insertIgnoreSql(t, row);
-        return conn.prepare(u.query).bind(...u.args);
-      });
-      for (let i = 0; i < stmts.length; i += RESYNC_BATCH) {
-        await conn.batch(stmts.slice(i, i + RESYNC_BATCH));
+        stmts.push(conn.prepare(u.query).bind(...u.args));
       }
     } catch (e) { console.error('[DO→D1 回补]', t, String(e)); }
+  }
+  for (let i = 0; i < stmts.length; i += RESYNC_BATCH) {
+    const group = stmts.slice(i, i + RESYNC_BATCH);
+    try { await conn.batch(group); }
+    catch (e) {
+      console.error('[DO→D1 批量失败，逐条重试]', String(e));
+      for (const s of group) { try { await s.run(); } catch (e2) { console.error('[DO→D1 单条失败]', String(e2)); } }
+    }
   }
   lastResyncAt = Date.now();
 }
@@ -69,19 +84,34 @@ async function ensureD1() {
   if (!conn) return false;
   if (!d1Ready) {
     d1Ready = (async () => {
-      for (const raw of SCHEMA_SQL.split(';')) {
-        const s = raw.trim();
-        if (!s) continue;
-        try { await conn.prepare(s).run(); } catch (e) { console.error('[D1 建表]', String(e)); }
+      // 建表 / 建索引 30 条合并为一次批量往返（失败再逐条降级，语义不变）。
+      const ddls = SCHEMA_SQL.split(';').map((s) => s.trim()).filter(Boolean).map((s) => conn.prepare(s));
+      try { await conn.batch(ddls); }
+      catch (e) {
+        console.error('[D1 批量建表失败，逐条重试]', String(e));
+        for (const st of ddls) { try { await st.run(); } catch (e2) { console.error('[D1 建表]', String(e2)); } }
       }
       // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，先幂等补齐再同步。
-      for (const [table, col, ddl] of D1_ENSURE_COLUMNS) {
-        try {
-          const info = await conn.prepare(`PRAGMA table_info(${table})`).all();
-          if (!(info.results || []).some((c) => c.name === col)) {
-            await conn.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`).run();
+      // PRAGMA 也合并成一次批量查询，再一次性 ALTER 缺的列。
+      try {
+        const infos = await conn.batch(D1_ENSURE_COLUMNS.map(([table]) => conn.prepare(`PRAGMA table_info(${table})`)));
+        const alters = [];
+        D1_ENSURE_COLUMNS.forEach(([table, col, ddl], i) => {
+          if (!(infos[i]?.results || []).some((c) => c.name === col)) {
+            alters.push(conn.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`));
           }
-        } catch (e) { console.error('[D1 列补齐]', table, col, String(e)); }
+        });
+        if (alters.length) await conn.batch(alters);
+      } catch (e) {
+        console.error('[D1 批量补列失败，逐条重试]', String(e));
+        for (const [table, col, ddl] of D1_ENSURE_COLUMNS) {
+          try {
+            const info = await conn.prepare(`PRAGMA table_info(${table})`).all();
+            if (!(info.results || []).some((c) => c.name === col)) {
+              await conn.prepare(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`).run();
+            }
+          } catch (e2) { console.error('[D1 列补齐]', table, col, String(e2)); }
+        }
       }
       // 冷启动必做一次双向回补（含首次握手），不再依赖一次性的 d1-synced 标记。
       await resyncBothWays(conn);
