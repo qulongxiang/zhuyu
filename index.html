@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=21" />
+  <link rel="stylesheet" href="/styles.css?v=22" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -59,7 +59,7 @@
         // 首次失败先自动重试一次，避免移动网络抖动直接把正常启动判成失败
         setTimeout(function () {
           if (!alive()) return;
-          var base = url.split('?')[0] + '?v=21&retry=1';
+          var base = url.split('?')[0] + '?v=22&retry=1';
           var el;
           if (t.tagName === 'SCRIPT') { el = document.createElement('script'); el.src = base; }
           else { el = document.createElement('link'); el.rel = 'stylesheet'; el.href = base; }
@@ -171,12 +171,15 @@
         <div><h2>今天要处理</h2><span id="overviewGreeting" hidden></span></div>
         <span id="overviewDate" class="overview-date"></span>
       </div>
+      <div class="today-group">
       <div class="today-block">
         <div class="today-head">
           <span id="todayCount" class="today-count">0 件待处理</span>
+          <button type="button" id="soonToggle" class="soon-toggle" hidden aria-expanded="false">0 件临近</button>
           <span id="dueCountdown" class="due-chip">暂无临近截止</span>
         </div>
         <div id="todayCardsNote" class="today-note" hidden></div>
+        <div id="soonPanel" class="soon-panel" hidden><div class="soon-head">临近任务 · 截止日距今 2 天内</div><div id="soonList" class="today-list"></div></div>
         <div id="todayList" class="today-list"></div>
       </div>
       <div class="focus-bar">
@@ -190,6 +193,7 @@
         <div class="stat"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.6L16 9"/></svg></span><div><b id="statDone">0</b><span>已完成</span></div></div>
         <div class="stat stat-accent"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5M4 19h16"/><path d="m8 15 4-5 3 3 4-6"/></svg></span><div><b id="statRate">0%</b><span>今日完成率</span></div></div>
       </div>
+      </div><!-- /today-group：今天要处理整体位于近 7 天完成情况之上 -->
       <div class="week-block">
         <div class="week-head"><span class="eyebrow">近 7 天完成情况</span><span id="weekStreak" class="week-streak">连续 0 天</span></div>
         <div id="weekStrip" class="week-strip"></div>
@@ -201,6 +205,10 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>执行台</h2><span class="panel-caption">任务列表 + 专注计时与温柔汇总</span></div></div>
         <span id="execBadge" class="status-chip">待选择</span>
+      </div>
+      <div class="sub-tabs" id="execTabs">
+        <button type="button" data-subtab="exec" data-val="active" class="active">未执行 <em id="cnt-exec-active">0</em></button>
+        <button type="button" data-subtab="exec" data-val="done">已执行 <em id="cnt-exec-done">0</em></button>
       </div>
       <div id="execTaskList" class="exec-task-list"></div>
       <div class="exec-grid">
@@ -226,8 +234,8 @@
     <!-- ② 目标：闭环看板 + 计划 + 任务 -->
     <section class="panel" id="goalBoardSection" data-group="goal">
       <div class="panel-head">
-        <div class="panel-heading"><i class="panel-bar"></i><div><h2>目标看板</h2><span class="panel-caption">有终点、有总量，按周期拆成具体任务</span></div></div>
-        <div class="head-tools"><button id="refreshGoals" class="btn-ghost small">刷新</button></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>进度看板</h2><span class="panel-caption">完成率 · 连续打卡 · 预计完成 · 打卡次数与时长</span></div></div>
+        <div class="head-tools"><select id="goalSort" class="mini-select"><option value="time">最新添加</option><option value="priority">按优先级</option><option value="due">按截止时间</option></select><button id="refreshGoals" class="btn-ghost small">刷新</button></div>
       </div>
       <div id="goalBoard" class="goal-board"></div>
     </section>
@@ -236,7 +244,7 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>计划</h2><span class="panel-caption">名称、优先级、开始日、截止日、配色</span></div></div>
         <div class="head-tools">
-          <select id="planSort" class="mini-select"><option value="time">最新时间</option><option value="priority">按优先级</option><option value="custom">自定义顺序</option></select>
+          <select id="planSort" class="mini-select"><option value="due">按截止时间</option><option value="priority">按优先级</option><option value="time">最新添加</option></select>
           <button id="addPlanBtn" class="btn-add" aria-expanded="false">+ 新建计划</button>
         </div>
       </div>
@@ -258,6 +266,11 @@
         </div>
         <div class="form-actions"><button type="submit" class="primary">保存计划</button><button type="button" class="ghost" data-close-form="planForm">取消</button></div>
       </form>
+      <div class="sub-tabs" id="planTabs">
+        <button type="button" data-subtab="plans" data-val="todo" class="active">待完成 <em id="cnt-plan-todo">0</em></button>
+        <button type="button" data-subtab="plans" data-val="done">已完成 <em id="cnt-plan-done">0</em></button>
+        <button type="button" data-subtab="plans" data-val="voided">已作废 <em id="cnt-plan-voided">0</em></button>
+      </div>
       <div id="planList" class="list"></div>
     </section>
 
@@ -265,7 +278,7 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>任务</h2><span class="panel-caption">按截止日排进今日清单，可拆分步完成</span></div></div>
         <div class="head-tools">
-          <select id="taskSort" class="mini-select"><option value="time">最新时间</option><option value="priority">按优先级</option><option value="custom">自定义顺序</option></select>
+          <select id="taskSort" class="mini-select"><option value="due">按截止时间</option><option value="priority">按优先级</option><option value="time">最新添加</option></select>
           <button id="addTaskBtn" class="btn-add" aria-expanded="false">+ 新建任务</button>
         </div>
       </div>
@@ -276,14 +289,18 @@
           <label class="field"><span>优先级</span><select id="taskPriority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
           <label class="field"><span>配色</span><select id="taskColor"><option value="teal">青碧</option><option value="blue">湖蓝</option><option value="amber">暖橙</option><option value="rose">绛红</option><option value="violet">紫藤</option><option value="slate">石板</option></select></label>
           <label class="field field-full"><span>截止日</span><input id="taskDue" type="date" /></label>
-          <label class="field field-full" id="estimateField" hidden><span>预估时长（分钟，可不填，开始执行时关联执行台倒计时）</span><input id="taskEstimate" type="number" min="5" max="480" value="25" /></label>
-          <div class="field field-full" id="stepsField" hidden>
+          <div class="field field-full" id="stepsField">
             <button type="button" id="toggleSteps" class="btn-ghost small" aria-expanded="false">分步完成</button>
             <div id="stepsBox" hidden><div id="stepsInputs"></div><button type="button" id="addStepBtn" class="btn-ghost small">再加一步</button></div>
           </div>
         </div>
         <div class="form-actions"><button type="submit" class="primary">保存任务</button><button type="button" class="ghost" data-close-form="taskForm">取消</button></div>
       </form>
+      <div class="sub-tabs" id="taskTabs">
+        <button type="button" data-subtab="tasks" data-val="todo" class="active">待完成 <em id="cnt-task-todo">0</em></button>
+        <button type="button" data-subtab="tasks" data-val="done">已完成 <em id="cnt-task-done">0</em></button>
+        <button type="button" data-subtab="tasks" data-val="voided">已作废 <em id="cnt-task-voided">0</em></button>
+      </div>
       <div id="taskList" class="list"></div>
     </section>
 
@@ -311,8 +328,11 @@
           <button type="button" data-pool-filter="all" class="btn-ghost small active">全部</button>
           <button type="button" data-pool-filter="idea" class="btn-ghost small">待分析</button>
           <button type="button" data-pool-filter="analyzed" class="btn-ghost small">已分析</button>
-          <button type="button" data-pool-filter="promoted" class="btn-ghost small">已转正</button>
         </div>
+      </div>
+      <div class="sub-tabs" id="backlogTabs">
+        <button type="button" data-subtab="backlog" data-val="pending" class="active">待转正 <em id="cnt-backlog-pending">0</em></button>
+        <button type="button" data-subtab="backlog" data-val="promoted">已转正 <em id="cnt-backlog-promoted">0</em></button>
       </div>
       <div id="backlogList" class="pool-list"></div>
     </section>
@@ -355,6 +375,10 @@
         <label class="field"><span>期望结果（可选）</span><input id="reqExpected" placeholder="你希望它变成什么样" /></label>
         <div class="form-actions"><button type="submit" id="reqSubmit" class="primary">提交建议</button><button type="button" id="cancelEditReq" class="ghost" hidden>取消编辑</button></div>
       </form>
+      <div class="sub-tabs" id="requestTabs">
+        <button type="button" data-subtab="requests" data-val="open" class="active">待解决 <em id="cnt-req-open">0</em></button>
+        <button type="button" data-subtab="requests" data-val="resolved">已解决 <em id="cnt-req-resolved">0</em></button>
+      </div>
       <div class="table-wrap"><table class="data-table request-table">
         <colgroup><col class="c-5p" /><col class="c-11p" /><col class="c-38p" /><col class="c-19p" /><col class="c-10p" /><col class="c-17p" /></colgroup>
         <thead><tr><th>序号</th><th>提出人</th><th>问题描述</th><th>期望结果</th><th>解决状态</th><th>操作</th></tr></thead><tbody id="requestTable"></tbody>
@@ -398,7 +422,7 @@
     <section class="panel" id="adminSection" data-group="manage" hidden>
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>用户管理</h2><span class="panel-caption">权限与密码维护</span></div></div>
-        <button id="refreshUsers" class="btn-ghost small">刷新</button>
+        <div class="head-tools"><button id="batchDelUsers" class="btn-ghost small danger-text">批量删除选中</button><button id="refreshUsers" class="btn-ghost small">刷新</button></div>
       </div>
       <div class="collapse-box" id="resetReqBox">
         <button type="button" class="collapse-toggle" id="resetReqToggle" aria-expanded="false">
@@ -411,8 +435,8 @@
           <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>申请时间</th><th>状态</th><th>操作</th></tr></thead><tbody id="resetReqTable"></tbody></table></div>
         </div>
       </div>
-      <div class="sub-head"><h3>全部用户</h3></div>
-      <div class="table-wrap"><table class="data-table"><thead><tr><th>序号</th><th>账号</th><th>昵称</th><th>最近登录</th><th>权限</th><th>操作</th></tr></thead><tbody id="userTable"></tbody></table></div>
+      <div class="sub-head"><h3>全部用户</h3><label class="check-all"><input type="checkbox" id="userCheckAll" /> 全选本页可删除账号</label></div>
+      <div class="table-wrap"><table class="data-table"><thead><tr><th>选择</th><th>序号</th><th>账号</th><th>昵称</th><th>最近登录</th><th>权限</th><th>操作</th></tr></thead><tbody id="userTable"></tbody></table></div>
     </section>
 
     <section class="panel" id="logSection" data-group="manage" hidden>
@@ -432,15 +456,20 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>数据安全</h2><span class="panel-caption">加密存储，可导出备份</span></div><span id="securityStatus" class="status-chip">检查中…</span></div>
       </div>
-      <div class="security-grid">
-        <div class="sec-box"><h3>导出加密备份</h3><p class="muted left">只导出当前账号的数据为一个加密文件。</p><input id="exportPwd" type="password" placeholder="备份密码（至少 6 位）" /><div class="actions"><button id="exportBtn">导出备份</button></div></div>
-        <div class="sec-box"><h3>导入备份</h3><p class="muted left">合并保留现有数据；替换会清空当前账号后导入。</p><input id="importFile" type="file" accept=".json,application/json" /><input id="importPwd" type="password" placeholder="备份密码" /><select id="importMode"><option value="merge">合并</option><option value="replace">替换（清空）</option></select><div class="actions"><button id="importBtn">导入</button></div></div>
-        <div class="sec-box"><h3>自动备份 <button id="backupNow" class="btn-ghost small">立即备份</button></h3><p class="muted left">每次改动后自动生成快照，保留最近 10 份。</p><div id="backupList" class="list"></div></div>
+      <div class="sub-tabs" id="securityTabs">
+        <button type="button" data-subtab="security" data-val="export" class="active">导出加密备份</button>
+        <button type="button" data-subtab="security" data-val="import">导出备份 / 导入</button>
+        <button type="button" data-subtab="security" data-val="auto">自动备份</button>
+      </div>
+      <div class="security-panes">
+        <div class="sec-box sec-pane" data-sec="export"><h3>导出加密备份</h3><p class="muted left">只导出当前账号的数据为一个加密文件。</p><input id="exportPwd" type="password" placeholder="备份密码（至少 6 位）" /><div class="actions"><button id="exportBtn">导出备份</button></div></div>
+        <div class="sec-box sec-pane" data-sec="import" hidden><h3>导入备份</h3><p class="muted left">合并保留现有数据；替换会清空当前账号后导入。</p><input id="importFile" type="file" accept=".json,application/json" /><input id="importPwd" type="password" placeholder="备份密码" /><select id="importMode"><option value="merge">合并</option><option value="replace">替换（清空）</option></select><div class="actions"><button id="importBtn">导入</button></div></div>
+        <div class="sec-box sec-pane" data-sec="auto" hidden><h3>自动备份 <button id="backupNow" class="btn-ghost small">立即备份</button></h3><p class="muted left">每次改动后自动生成快照，保留最近 10 份。</p><div id="backupList" class="list"></div></div>
       </div>
     </section>
 
   </main>
 
-  <script src="/app.js?v=21"></script>
+  <script src="/app.js?v=22"></script>
 </body>
 </html>

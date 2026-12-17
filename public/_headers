@@ -3,5 +3,5 @@
   X-Frame-Options: DENY
   Referrer-Policy: no-referrer
   Permissions-Policy: geolocation=(), microphone=(), camera=(), payment=(), usb=()
-  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-492EZL7OgPqXqHhM6FctDlvcGdOvqnQGZZL9QsCxC98=' 'sha256-1isAmhA/swRGeD0Qz3SkLF2s9rGXFBOG1RMAJ5/MPlA='; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-FaPU9WoUXHuc1BTsFExa32ArKYKBwMRerUYans74iq4=' 'sha256-YTiD/EWQRvvAY1bfADbNDVYCAxMU3lzajSOVs8d3b4I='; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
   Cache-Control: no-cache

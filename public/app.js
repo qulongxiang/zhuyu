@@ -39,6 +39,7 @@ let caps = { requests: false, admin: false, logs: false, resetReq: false };
 let currentTaskId = null;
 let summaryCache = {};
 let authMode = 'login';
+let editingPlanId = null, editingTaskId = null;
 
 // 点击即时反馈：capture 阶段先给按钮处理态，请求返回或 1.2 秒兜底后恢复
 let apiPending = 0;
@@ -69,7 +70,7 @@ function showMask(text = '处理中…') {
 }
 function hideMask() { maskCount = Math.max(0, maskCount - 1); if (!maskCount) { const m = $('globalMask'); if (m) m.hidden = true; } }
 // 统一请求：超时保护 + 401 自动回到登录态，避免请求挂起时界面"卡住没反应"
-async function api(path, method = 'GET', body, timeoutMs = 15000) {
+async function api(path, method = 'GET', body, timeoutMs = 30000) {
   apiPending++;
   if (method !== 'GET') showMask('处理中…');
   const ctrl = new AbortController();
@@ -131,9 +132,17 @@ const priorityName = { high: '高', normal: '普通', low: '低' };
 const priorityRank = { high: 0, normal: 1, low: 2 };
 const backlogMap = () => Object.fromEntries((state.backlog || []).map((b) => [b.id, b.title]));
 // 默认「最新时间」；「自定义顺序」保留移动排序的结果，「按优先级」按优先级分组
+// 按截止时间：越接近当前时间（含已逾期）越排在上面；无截止日的排最后，避免抖动用 id 兜底。
+const byDueDate = (arr) => [...arr].sort((a, b) => {
+  const da = dateOnly(a.target_date || a.due_at || a.adjusted_due_at || '');
+  const db = dateOnly(b.target_date || b.due_at || b.adjusted_due_at || '');
+  const na = da ? Date.parse(da + 'T00:00:00Z') : Infinity;
+  const nb = db ? Date.parse(db + 'T00:00:00Z') : Infinity;
+  return (na - nb) || (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1) || String(a.id).localeCompare(String(b.id));
+});
 const sortByChoice = (arr, choice) => choice === 'priority'
   ? [...arr].sort((a, b) => (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1))
-  : choice === 'custom' ? arr : byRecent(arr);
+  : choice === 'due' ? byDueDate(arr) : byRecent(arr);
 
 function focusSec(t) {
   let s = t.actual_focus_sec || 0;
@@ -285,9 +294,8 @@ function pagerUI(key, anchor, rerender, noun = '条') {
     anchor.after(el);
   }
   const info = pageState[key + ':info'] || { page: 1, pages: 1, total: 0 };
-  if (info.pages <= 1) { el.hidden = true; el.innerHTML = ''; return; }
   el.hidden = false;
-  const p = info.page, last = info.pages;
+  const p = info.page, last = Math.max(1, info.pages);
   const nums = [];
   const from = Math.max(1, Math.min(p - 2, last - 4));
   for (let i = from; i < Math.min(last, from + 4) + 1; i++) nums.push(i);
@@ -300,8 +308,32 @@ function pagerUI(key, anchor, rerender, noun = '条') {
       <button type="button" data-pg="${last}" ${p === last ? 'disabled' : ''}>末页</button>
     </span>`;
   el.querySelectorAll('button[data-pg]').forEach((b) => {
+    // 翻页只重排内存数据并渲染，绝不重新发起网络请求：避免网络抖动时误报「网络连接失败」
     b.onclick = () => { pageState[key] = Number(b.dataset.pg); rerender(); };
   });
+}
+// ---------- 模块内状态菜单：同类数据按待完成/已完成/已作废等分组，默认展示待完成 ----------
+const tabState = { exec: 'active', plans: 'todo', tasks: 'todo', backlog: 'pending', requests: 'open', security: 'export' };
+const TAB_RENDER = {
+  exec: () => renderExecTaskList(), plans: () => renderPlans(), tasks: () => renderTaskList(),
+  backlog: () => renderBacklog(), requests: () => renderRequests(), security: () => applySecurityTab()
+};
+function bindSubTabs() {
+  document.querySelectorAll('button[data-subtab]').forEach((b) => {
+    b.onclick = () => {
+      const key = b.dataset.subtab;
+      tabState[key] = b.dataset.val;
+      document.querySelectorAll(`button[data-subtab="${key}"]`).forEach((x) => x.classList.toggle('active', x === b));
+      const fn = TAB_RENDER[key];
+      if (fn) fn();
+    };
+  });
+}
+function refreshTabCounts(counts) {
+  for (const [id, n] of Object.entries(counts)) { const el = $(id); if (el) el.textContent = String(n); }
+}
+function applySecurityTab() {
+  document.querySelectorAll('.sec-pane').forEach((el) => { el.hidden = el.dataset.sec !== tabState.security; });
 }
 const dateInputOpt = (label) => ({
   title: label, type: 'date', okText: '保存',
@@ -345,73 +377,77 @@ function todayBuckets() {
 // ---------- 渲染：闭环「今天要处理」行动区 ----------
 // 数据来自后端计算层 state.todayCards：昨日漏打卡自动置顶，黄卡解释休息日、红卡解释滚入今日，
 // 逾期显示天数并给「立即完成 / 调整计划」两个出口；补记最近 6 天带「补」标、按真实日期参与推算。
-function renderToday() {
-  const tc = state.todayCards || { cards: [], streak: 0, missedThisWeek: 0, restAvailable: true, yesterdayMissed: false };
-  const cards = tc.cards || [];
-  const overdueN = cards.filter((c) => c.overdue > 0).length;
-  $('todayCount').textContent = `${cards.length} 件待处理${overdueN ? ` · ${overdueN} 件逾期` : ''}`;
-  $('todayCount').classList.toggle('has-overdue', overdueN > 0);
-  const note = $('todayCardsNote');
-  if (tc.yesterdayMissed) {
-    note.hidden = false;
-    note.className = 'today-note ' + (tc.restAvailable ? 'rest' : 'roll');
-    note.textContent = tc.restAvailable
-      ? `昨天没有打卡，已自动使用本周 1 个休息日，连续 ${tc.streak} 天不中断。`
-      : `本周休息日已用过，昨天的目标滚入今日，连续天数重新计算。`;
-  } else { note.hidden = true; note.textContent = ''; }
-  const maxDay = localDay();
-  const minDay = new Date(Date.parse(maxDay + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
-  // 今日清单保留后端业务顺序（昨日漏打卡置顶、逾期靠前），同样按 10 条分页
-  const pg = pageSlice('today', cards);
-  $('todayList').innerHTML = pg.items.length ? pg.items.map((c, i) => {
-    const tone = c.tone === 'rest' ? 'rest' : c.tone === 'roll' ? 'roll' : c.overdue > 0 ? 'overdue' : 'today';
-    const dday = c.overdue > 0 ? `逾期 ${c.overdue} 天` : c.due === maxDay ? '今天截止' : `还有 ${Math.round((Date.parse(c.due + 'T00:00:00Z') - Date.parse(maxDay + 'T00:00:00Z')) / 86400000)} 天`;
-    return `<div class="today-row ${tone} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
+// ---------- 渲染：闭环「今天要处理」行动区 ----------
+// 只显示逾期未处理与今天截止的任务；临近任务（截止日距今 <=2 天）收进隐藏菜单。
+// 逾期项提供「补卡」：填写完成日期与用时，确认后与正常完成一致，但打卡写「补」标。
+function todayRowHtml(c, i, pg, maxDay, minDay) {
+  const tone = c.tone === 'rest' ? 'rest' : c.tone === 'roll' ? 'roll' : c.overdue > 0 ? 'overdue' : 'today';
+  const gap = Math.round((Date.parse(c.due + 'T00:00:00Z') - Date.parse(maxDay + 'T00:00:00Z')) / 86400000);
+  const dday = c.overdue > 0 ? `逾期 ${c.overdue} 天` : gap === 0 ? '今天截止' : `还有 ${gap} 天`;
+  const unit = c.goalUnit || '件';
+  return `<div class="today-row ${tone} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
       <span class="today-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
       <div class="today-main">
         <div class="today-title"><span class="color-dot c-${esc(c.color)}"></span>${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? '<span class="pin-tag">已置顶</span>' : ''}</div>
         <div class="today-meta">
           <span>${esc(c.planTitle)}</span><span>截止 ${esc(c.due)}</span><span class="dday">${esc(dday)}</span>
           <span>连续 ${c.streak} 天</span>
-          ${c.restUsed ? '<span class="rest-tip">温和黄卡：本周休息日已自动使用</span>' : ''}
-          ${c.tone === 'roll' ? '<span class="roll-tip">红卡：昨日漏打卡已滚入今日</span>' : ''}
+          ${c.restUsed ? '<span class="rest-tip">本周休息日已自动使用，连续天数不中断</span>' : ''}
         </div>
       </div>
       <div class="today-acts">
         <button type="button" data-today-go="${esc(c.taskId)}">去执行</button>
         <button type="button" data-today-done="${esc(c.taskId)}">立即完成</button>
-        <button type="button" data-today-adjust="${esc(c.taskId)}">调整计划</button>
-        <button type="button" data-today-makeup="${esc(c.taskId)}">补记</button>
+        ${c.overdue > 0 ? `<button type="button" data-today-makeup="${esc(c.taskId)}">补卡</button>` : ''}
       </div>
-      <div class="makeup-box" hidden>
-        <label>日期 <input type="date" class="mk-day" min="${minDay}" max="${maxDay}" value="${maxDay}" /></label>
-        <label>分钟 <input type="number" class="mk-min" min="1" max="1440" value="25" /></label>
-        <button type="button" data-makeup-ok="${esc(c.taskId)}">确认补记</button>
+      <div class="go-box" hidden>
+        <div class="go-title">本次完成（<span class="go-unit">${esc(unit)}</span>）</div>
+        <div class="go-fields">
+          <label>完成量 <input type="number" class="go-amount" min="1" max="9999" value="1" /></label>
+          <label>用时（分钟）<input type="number" class="go-min" min="5" max="480" value="${Number(c.estimateMinutes) || 25}" /></label>
+          <label>日期 <input type="date" class="go-day" value="${maxDay}" /></label>
+          <button type="button" data-go-start="${esc(c.taskId)}">开始执行</button>
+        </div>
+        <p class="go-hint muted">开始执行后会跳转到执行台，倒计时按这里填写的用时计算。</p>
       </div>
+      ${c.overdue > 0 ? `<div class="makeup-box" hidden>
+        <div class="mk-title">补卡 · 填写实际完成日期与用时</div>
+        <div class="mk-fields">
+          <label>完成日期 <input type="date" class="mk-day" min="${minDay}" max="${maxDay}" value="${maxDay}" /></label>
+          <label>用时（分钟）<input type="number" class="mk-min" min="1" max="1440" value="25" /></label>
+          <button type="button" data-makeup-ok="${esc(c.taskId)}">确认补卡</button>
+        </div>
+      </div>` : ''}
     </div>`;
-  }).join('') : '<div class="today-empty">今天没有待处理的事。可以先去「目标」里定一件小事，或者给自己留一点休息。</div>';
-  const root = $('todayList');
+}
+// 行内按钮统一绑定：两个列表复用，渲染函数之间互不调用
+function bindTodayRows(root) {
   root.querySelectorAll('button[data-today-go]').forEach((btn) => {
     btn.onclick = () => {
-      currentTaskId = btn.dataset.todayGo;
-      renderExecution(); renderExecTaskList();
-      $('execSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
-      $('execSection').classList.add('exec-flash');
-      setTimeout(() => $('execSection').classList.remove('exec-flash'), 1200);
+      const box = btn.closest('.today-row').querySelector('.go-box');
+      box.hidden = !box.hidden;
+    };
+  });
+  root.querySelectorAll('button[data-go-start]').forEach((btn) => {
+    btn.onclick = async () => {
+      const row = btn.closest('.today-row');
+      const minutes = Number(row.querySelector('.go-min').value) || 25;
+      const day = row.querySelector('.go-day').value || localDay();
+      if (!await uiConfirm(`确定开始执行？执行台倒计时将按 ${minutes} 分钟计算。`, { title: '开始执行' })) return;
+      try {
+        await api(`/api/tasks/${btn.dataset.goStart}/start`, 'POST', { estimateMinutes: minutes, day });
+        currentTaskId = btn.dataset.goStart;
+        await load();
+        applyMenu('desk');
+        $('execSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (e) { uiAlert(e.message); }
     };
   });
   root.querySelectorAll('button[data-today-done]').forEach((btn) => {
     btn.onclick = async () => {
-      try { await api(`/api/tasks/${btn.dataset.todayDone}/start`, 'POST', {}).catch(() => {}); await api(`/api/tasks/${btn.dataset.todayDone}/complete`, 'POST', {}); await load(); }
-      catch (e) { uiAlert(e.message); }
-    };
-  });
-  root.querySelectorAll('button[data-today-adjust]').forEach((btn) => {
-    btn.onclick = async () => {
-      const next = new Date(Date.parse(maxDay + 'T00:00:00Z') + 86400000).toISOString().slice(0, 10);
-      const v = await uiPrompt('把截止日调整到', next, dateInputOpt('调整截止日'));
-      if (!v) return;
-      try { await api(`/api/tasks/${btn.dataset.todayAdjust}/adjust`, 'POST', { dueDate: v }); await load(); }
+      if (!await uiConfirm('确定立即完成这个任务？完成后会自动记录一次打卡。', { title: '立即完成' })) return;
+      // 单次请求完成，不再先 start 再 complete，避免串行请求在网络抖动时报「网络连接失败」
+      try { await api(`/api/tasks/${btn.dataset.todayDone}/complete`, 'POST', {}); await load(); }
       catch (e) { uiAlert(e.message); }
     };
   });
@@ -421,15 +457,61 @@ function renderToday() {
   root.querySelectorAll('button[data-makeup-ok]').forEach((btn) => {
     btn.onclick = async () => {
       const row = btn.closest('.today-row');
+      const day = row.querySelector('.mk-day').value;
+      const minutes = Number(row.querySelector('.mk-min').value) || 25;
+      if (!await uiConfirm(`确定按 ${day} 补卡完成？任务会标记完成，打卡记录带「补」标。`, { title: '确认补卡' })) return;
       try {
-        await api('/api/checkins', 'POST', { taskId: btn.dataset.makeupOk,
-          day: row.querySelector('.mk-day').value, minutes: Number(row.querySelector('.mk-min').value) || 0 });
+        await api(`/api/tasks/${btn.dataset.makeupOk}/complete`, 'POST', { makeup: true, day, minutes });
         await load();
       } catch (e) { uiAlert(e.message); }
     };
   });
-  pagerUI('today', root, renderToday, '件待处理');
 }
+function renderToday() {
+  const tc = state.todayCards || { cards: [], streak: 0, missedThisWeek: 0, restAvailable: true, yesterdayMissed: false };
+  const cards = tc.cards || [];
+  const soon = state.soonCards || [];
+  const overdueN = cards.filter((c) => c.overdue > 0).length;
+  $('todayCount').textContent = `${cards.length} 件待处理${overdueN ? ` · ${overdueN} 件逾期` : ''}`;
+  $('todayCount').classList.toggle('has-overdue', overdueN > 0);
+  const soonBtn = $('soonToggle');
+  soonBtn.textContent = `${soon.length} 件临近`;
+  soonBtn.hidden = soon.length === 0;
+  const note = $('todayCardsNote');
+  if (tc.yesterdayMissed) {
+    note.hidden = false;
+    note.className = 'today-note ' + (tc.restAvailable ? 'rest' : 'roll');
+    note.textContent = tc.restAvailable
+      ? `昨天没有打卡，已自动使用本周 1 个休息日，连续 ${tc.streak} 天不中断。`
+      : '昨天的目标已排到今天，先从最小的一步开始。';
+  } else { note.hidden = true; note.textContent = ''; }
+  const maxDay = localDay();
+  const minDay = new Date(Date.parse(maxDay + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
+  const pg = pageSlice('today', cards);
+  $('todayList').innerHTML = pg.items.length
+    ? pg.items.map((c, i) => todayRowHtml(c, i, pg, maxDay, minDay)).join('')
+    : '<div class="today-empty">今天没有待处理的事。可以先去「目标」里定一件小事，或者给自己留一点休息。</div>';
+  bindTodayRows($('todayList'));
+  pagerUI('today', $('todayList'), renderToday, '件待处理');
+}
+// 临近任务：隐藏菜单，点「几件临近」才出现，按截止日由近到远
+function renderSoon() {
+  const soon = state.soonCards || [];
+  const maxDay = localDay();
+  const minDay = new Date(Date.parse(maxDay + 'T00:00:00Z') - 6 * 86400000).toISOString().slice(0, 10);
+  const pg = pageSlice('soon', soon);
+  $('soonList').innerHTML = pg.items.length
+    ? pg.items.map((c, i) => todayRowHtml(c, i, pg, maxDay, minDay)).join('')
+    : '<div class="today-empty">近 2 天内没有临近截止的任务。</div>';
+  bindTodayRows($('soonList'));
+  pagerUI('soon', $('soonList'), renderSoon, '件临近');
+}
+$('soonToggle').onclick = () => {
+  const panel = $('soonPanel');
+  panel.hidden = !panel.hidden;
+  $('soonToggle').setAttribute('aria-expanded', String(!panel.hidden));
+  if (!panel.hidden) renderSoon();
+};
 
 // 最近一个未完成计划的截止倒计时（D-day），只做展示不改数据
 function renderDueCountdown() {
@@ -496,39 +578,62 @@ function renderOverview() {
     : done ? '今天的任务都完成了，做得很好。' : '还没有任务，先新建一个计划开始吧。';
 }
 
+// 列表操作区：不再提供上下箭头自定义顺序，只保留明确的动作按钮
 function itemActions(id, kind, voided, extra = '') {
   if (voided) return '';
-  const mv = `<button class="mv-btn" data-move="up" data-kind="${kind}" data-id="${esc(id)}" title="上移">↑</button><button class="mv-btn" data-move="down" data-kind="${kind}" data-id="${esc(id)}" title="下移">↓</button>`;
-  return `<div class="item-actions">${mv}${extra}</div>`;
+  return `<div class="item-actions">${extra}</div>`;
 }
+// 状态分组：计划与任务的「待完成 / 已完成 / 已作废」共用确定性规则
+const planGroup = (p) => p.status === 'voided' ? 'voided'
+  : (p.completed_at || ((p.tasks || []).length > 0 && (p.tasks || []).every((t) => t.status === 'done' || t.status === 'voided'))) ? 'done' : 'todo';
+const taskGroup = (t) => t.status === 'voided' ? 'voided' : ['done', 'skipped'].includes(t.status) ? 'done' : 'todo';
+// 补卡完成的任务在列表里显示「补」标，依据打卡流水的 is_makeup 标记
+const makeupTasks = () => new Set((state.checkins || []).filter((r) => r.is_makeup).map((r) => r.task_id));
+const makeupTag = (id, set) => set.has(id) ? '<span class="makeup-tag" title="含补卡完成记录">补</span>' : '';
 
 function renderPlans() {
   const bm = backlogMap();
-  const list = sortByChoice(state.plans, $('planSort').value);
+  const all = state.plans || [];
+  const tab = tabState.plans;
+  const list = sortByChoice(all.filter((p) => planGroup(p) === tab), $('planSort').value);
+  refreshTabCounts({
+    'cnt-plan-todo': all.filter((p) => planGroup(p) === 'todo').length,
+    'cnt-plan-done': all.filter((p) => planGroup(p) === 'done').length,
+    'cnt-plan-voided': all.filter((p) => planGroup(p) === 'voided').length
+  });
   const pg = pageSlice('plans', list);
   $('planList').innerHTML = pg.items.map((p) => {
     const done = (p.tasks || []).filter((t) => t.status === 'done').length;
     const voided = p.status === 'voided';
     const source = p.source_backlog_id && bm[p.source_backlog_id] ? ` · 来自预备：${esc(bm[p.source_backlog_id])}` : '';
     const due = dateOnly(p.target_date);
-    const dueText = due ? ` · 截止 ${esc(due)}` : '';
-    const acts = voided ? '' : `<button data-plan-act="void" data-id="${esc(p.id)}">作废</button><button data-plan-act="delete" data-id="${esc(p.id)}">删除</button>`;
+    const hasTasks = (p.tasks || []).length > 0;
+    const acts = voided ? ''
+      : `<button data-plan-act="edit" data-id="${esc(p.id)}">编辑</button><button data-plan-act="complete" data-id="${esc(p.id)}">立即完成</button>`
+        + (hasTasks ? `<button data-plan-act="void" data-id="${esc(p.id)}">作废</button>` : `<button data-plan-act="delete" data-id="${esc(p.id)}">删除</button>`);
+    const finish = p.completed_at ? `<span>实际完成 ${esc(dateOnly(p.completed_at))}</span>` : '';
     return `<div class="item ${voided ? 'voided' : ''}" data-id="${esc(p.id)}">
-      <div class="item-title"><span class="color-dot c-${esc(p.color || 'teal')}"></span>${priorityTag(p.priority)}<span>${esc(p.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}</div>
-      <div class="item-meta"><span>${esc(p.start_at ? String(p.start_at).slice(0, 10) : '未设开始日')} → ${esc(due || '未设截止日')}</span><span><b>${done}/${(p.tasks || []).length}</b> 完成</span>${source ? `<span>${source}</span>` : ''}</div>
+      <div class="item-title"><span class="color-dot c-${esc(p.color || 'teal')}"></span>${priorityTag(p.priority)}<span>${esc(p.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${planGroup(p) === 'done' && !voided ? '<span class="done-tag">已完成</span>' : ''}</div>
+      <div class="item-meta"><span>${esc(p.start_at ? String(p.start_at).slice(0, 10) : '未设开始日')} → ${esc(due || '未设截止日')}</span><span><b>${done}/${(p.tasks || []).length}</b> 完成</span>${finish}${source ? `<span>${source}</span>` : ''}</div>
       ${itemActions(p.id, 'plans', voided, acts)}
     </div>`;
-  }).join('') || '<div class="muted">还没有计划，先加一个</div>';
-  bindMoves($('planList'));
+  }).join('') || `<div class="muted">${tab === 'voided' ? '还没有已作废的计划' : tab === 'done' ? '还没有已完成的计划' : '还没有计划，先加一个'}</div>`;
   $('planList').querySelectorAll('button[data-plan-act]').forEach((btn) => {
     btn.onclick = async () => {
-      const isDel = btn.dataset.planAct === 'delete';
-      if (!await uiConfirm(isDel ? '确定删除这个计划？未执行的计划可删除，删除后不可恢复。' : '确定作废这个计划？作废后记录仍会保留。', { danger: isDel, title: isDel ? '删除计划' : '作废计划' })) return;
-      try { await api(`/api/plans/${btn.dataset.id}/${isDel ? 'delete' : 'void'}`, 'POST', {}); await load(); }
+      const act = btn.dataset.planAct, id = btn.dataset.id;
+      if (act === 'edit') { enterPlanEdit(id); return; }
+      const names = { complete: '立即完成', void: '作废', delete: '删除' };
+      const texts = {
+        complete: '确定立即完成这个计划？其下未完成任务会一并完成并记录打卡。',
+        void: '确定作废这个计划？有关联的任务也会同时标记作废，记录仍会保留。',
+        delete: '确定删除这个计划？删除后不可恢复。'
+      };
+      if (!await uiConfirm(texts[act], { danger: act === 'delete' || act === 'void', title: names[act] + '计划' })) return;
+      try { await api(`/api/plans/${id}/${act}`, 'POST', {}); await load(); }
       catch (e) { uiAlert(e.message); }
     };
   });
-  const options = state.plans.filter((p) => p.status !== 'voided').map((p) => `<option value="${esc(p.id)}">${esc(p.title)}</option>`).join('');
+  const options = all.filter((p) => p.status !== 'voided').map((p) => `<option value="${esc(p.id)}">${esc(p.title)}</option>`).join('');
   $('taskPlan').innerHTML = '<option value="">独立任务</option>' + options;
   pagerUI('plans', $('planList'), renderPlans, '个计划');
 }
@@ -545,15 +650,21 @@ function bindMoves(root) {
 }
 
 // 执行台直接列出正在执行 / 待执行的任务，点击一次即可切换计时对象，不用下拉逐个找
+// 执行台：未执行菜单只列正在执行 / 暂停 / 延期的任务，不显示未开始的 todo；已执行菜单列已完成的任务
 function renderExecTaskList() {
-  const tasks = allTasks().filter((t) => {
-    if (['voided', 'done', 'skipped'].includes(t.status)) return false;
+  const tab = tabState.exec;
+  const valid = allTasks().filter((t) => {
+    if (t.status === 'voided' || t.status === 'skipped') return false;
     const plan = planOf(t.plan_id);
     return !plan || plan.status !== 'voided';
   });
+  const active = valid.filter((t) => t.status === 'doing' || (t.run_started_at && t.status !== 'done'));
+  const done = valid.filter((t) => t.status === 'done');
+  refreshTabCounts({ 'cnt-exec-active': active.length, 'cnt-exec-done': done.length });
+  const tasks = tab === 'done' ? done : active;
   tasks.sort((a, b) => (a.status === 'doing' ? -1 : 0) - (b.status === 'doing' ? -1 : 0));
   if (currentTaskId && tasks.some((t) => t.id === currentTaskId)) { /* 保留当前选择 */ }
-  else currentTaskId = tasks.length ? tasks[0].id : null;
+  else currentTaskId = tab === 'active' && tasks.length ? tasks[0].id : null;
   const pg = pageSlice('exec', tasks);
   $('execTaskList').innerHTML = pg.items.length ? pg.items.map((t) => {
     const running = t.status === 'doing' && !!t.run_active_since;
@@ -563,16 +674,28 @@ function renderExecTaskList() {
       <span class="exec-task-title">${esc(t.title)}</span>
       <span class="exec-task-meta">${esc(plan ? plan.title : '独立任务')} · ${esc(statusName[t.status] || t.status)}${t.due_at ? ` · 截止 ${esc(dateOnly(t.due_at))}` : ''}</span>
     </button>`;
-  }).join('') : '<div class="muted">还没有可执行的任务，去「目标」里新建一个吧</div>';
+  }).join('') : `<div class="muted">${tab === 'done' ? '还没有已执行完成的任务' : '当前没有正在执行或暂停中的任务；从今天要处理里点「去执行」开始'}</div>`;
   $('execTaskList').querySelectorAll('button[data-exec-task]').forEach((btn) => {
-    btn.onclick = () => { currentTaskId = btn.dataset.execTask; renderExecution(); renderExecTaskList(); };
+    btn.onclick = () => {
+      currentTaskId = btn.dataset.execTask;
+      $('execTaskList').querySelectorAll('.exec-task').forEach((x) => x.classList.toggle('active', x === btn));
+      renderExecution();
+    };
   });
   pagerUI('exec', $('execTaskList'), renderExecTaskList, '个任务');
 }
 
 function renderTaskList() {
   const bm = backlogMap();
-  const list = sortByChoice(allTasks(), $('taskSort').value);
+  const mk = makeupTasks();
+  const all = allTasks();
+  const tab = tabState.tasks;
+  const list = sortByChoice(all.filter((t) => taskGroup(t) === tab), $('taskSort').value);
+  refreshTabCounts({
+    'cnt-task-todo': all.filter((t) => taskGroup(t) === 'todo').length,
+    'cnt-task-done': all.filter((t) => taskGroup(t) === 'done').length,
+    'cnt-task-voided': all.filter((t) => taskGroup(t) === 'voided').length
+  });
   const pg = pageSlice('tasks', list);
   $('taskList').innerHTML = pg.items.map((t) => {
     const voided = t.status === 'voided';
@@ -581,37 +704,32 @@ function renderTaskList() {
     const source = t.source_backlog_id && bm[t.source_backlog_id] ? ` · 预备：${esc(bm[t.source_backlog_id])}` : '';
     const steps = state.steps?.[t.id] || [];
     const canDelete = t.status === 'todo' && !t.run_started_at;
-    // 任务列表直接控制开始，不再需要先「选中」再到执行台操作
-    const startAct = t.status === 'todo' ? `<button data-task-act="start" data-id="${esc(t.id)}" class="primary">开始</button>`
-      : t.status === 'doing' ? `<button data-task-act="focus" data-id="${esc(t.id)}">去执行台</button>` : '';
-    const acts = voided ? '' : `${startAct}<button data-task-act="void" data-id="${esc(t.id)}">作废</button>${canDelete ? `<button data-task-act="delete" data-id="${esc(t.id)}">删除</button>` : ''}`;
+    const canFinish = !voided && t.status !== 'done';
+    const acts = voided ? ''
+      : `<button data-task-act="edit" data-id="${esc(t.id)}">编辑</button>`
+        + (canFinish ? `<button data-task-act="complete" data-id="${esc(t.id)}">立即完成</button>` : '')
+        + (canDelete ? `<button data-task-act="delete" data-id="${esc(t.id)}">删除</button>` : `<button data-task-act="void" data-id="${esc(t.id)}">作废</button>`);
     return `<div class="item ${voided ? 'voided' : ''} ${t.status === 'done' ? 'done' : ''}" data-id="${esc(t.id)}">
-      <div class="item-title">${priorityTag(t.priority)}<span>${esc(t.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}</div>
-      <div class="item-meta"><span>${statusName[t.status] || t.status}</span><span>${planInfo}</span><span>预估 <b>${t.estimate_minutes}</b> 分钟</span>${t.status === 'done' ? `<span>专注 ${fmtDur(t.actual_focus_sec || 0)}</span>` : ''}${source ? `<span>${source}</span>` : ''}</div>
+      <div class="item-title">${priorityTag(t.priority)}<span>${esc(t.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${makeupTag(t.id, mk)}</div>
+      <div class="item-meta"><span>${statusName[t.status] || t.status}</span><span>${planInfo}</span><span>预估 <b>${t.estimate_minutes}</b> 分钟</span>${t.due_at ? `<span>截止 ${esc(dateOnly(t.due_at))}</span>` : ''}${t.status === 'done' ? `<span>专注 ${fmtDur(t.actual_focus_sec || 0)}</span>` : ''}${source ? `<span>${source}</span>` : ''}</div>
       ${steps.length ? `<div class="item-meta"><span>步骤：${steps.map((s) => esc(s.content)).join(' → ')}</span></div>` : t.first_step ? `<div class="item-meta"><span>第一步：${esc(t.first_step)}</span></div>` : ''}
       ${itemActions(t.id, 'tasks', voided, acts)}
     </div>`;
-  }).join('') || '<div class="muted">还没有任务</div>';
-  bindMoves($('taskList'));
+  }).join('') || `<div class="muted">${tab === 'voided' ? '还没有已作废的任务' : tab === 'done' ? '还没有已完成的任务' : '还没有任务'}</div>`;
   $('taskList').querySelectorAll('button[data-task-act]').forEach((btn) => {
     btn.onclick = async (e) => {
       e.stopPropagation();
       const act = btn.dataset.taskAct, id = btn.dataset.id;
-      if (act === 'start' || act === 'focus') {
-        try {
-          if (act === 'start') await api(`/api/tasks/${id}/start`, 'POST', {});
-          currentTaskId = id;
-          await load();
-          applyMenu('desk');
-          $('execSection').scrollIntoView({ behavior: 'smooth', block: 'start' });
-        } catch (err) { uiAlert(err.message); }
-        return;
-      }
-      const isDel = act === 'delete';
-      if (!await uiConfirm(isDel ? '确定删除这个任务？未执行的任务可删除，删除后不可恢复。' : '确定作废这个任务？作废后记录仍会保留。', { danger: isDel, title: isDel ? '删除任务' : '作废任务' })) return;
+      if (act === 'edit') { enterTaskEdit(id); return; }
+      const texts = {
+        complete: '确定立即完成这个任务？完成后会自动记录一次打卡。',
+        void: '确定作废这个任务？记录仍会保留。',
+        delete: '确定删除这个任务？删除后不可恢复。'
+      };
+      if (!await uiConfirm(texts[act], { danger: act === 'delete', title: act === 'complete' ? '立即完成任务' : act === 'delete' ? '删除任务' : '作废任务' })) return;
       try {
-        await api(`/api/tasks/${id}/${isDel ? 'delete' : 'void'}`, 'POST', {});
-        if (currentTaskId === id) currentTaskId = null;
+        await api(`/api/tasks/${id}/${act}`, 'POST', {});
+        if (currentTaskId === id && act !== 'complete') currentTaskId = null;
         await load();
       } catch (err) { uiAlert(err.message); }
     };
@@ -657,23 +775,26 @@ const POOL_STATUS = { idea: '待分析', analyzed: '已分析', promoted: '已�
 const POOL_URGENCY = { urgent_important: '紧急且重要', urgent_not_important: '紧急不重要', not_urgent_important: '重要不紧急', not_urgent_not_important: '不紧急不重要' };
 function renderBacklog() {
   const items = state.backlog || [];
-  const n = (s) => items.filter((b) => b.status === s).length;
+  const tab = tabState.backlog;
+  const n = (v) => items.filter((b) => b.status === v).length;
   $('backlogStats').innerHTML = `共 <b>${items.length}</b> 条　·　待分析 <b>${n('idea')}</b>　·　已分析 <b>${n('analyzed')}</b>　·　已转正 <b>${n('promoted')}</b>`;
-  const shown = poolFilter === 'all' ? items : items.filter((b) => b.status === poolFilter);
+  refreshTabCounts({ 'cnt-backlog-pending': items.filter((b) => b.status !== 'promoted').length, 'cnt-backlog-promoted': n('promoted') });
+  const byTab = tab === 'promoted' ? items.filter((b) => b.status === 'promoted') : items.filter((b) => b.status !== 'promoted');
+  const shown = poolFilter === 'all' ? byTab : byTab.filter((b) => b.status === poolFilter);
   const pg = pageSlice('backlog', byRecent(shown));
   $('backlogList').innerHTML = pg.items.map((b) => {
     const a = b.analysis;
     const canUse = b.status !== 'promoted' && b.status !== 'dropped';
     const steps = a?.decomposition || [];
     const skills = a?.skills || [];
-    const minutes = steps.reduce((s, x) => s + (Number(x.minutes) || 0), 0);
+    const minutes = steps.reduce((v, x) => v + (Number(x.minutes) || 0), 0);
     const analysis = a ? `<div class="pool-analysis">
       <div class="pool-analysis-head"><span class="pool-kicker">分析结果</span><span class="muted">${esc(providerLabel(a.provider))}</span></div>
       <p class="pool-summary">${esc(a.summary || '—')}</p>
       <div class="pool-analysis-grid">
         <div class="pool-block">
           <span class="pool-kicker">拆解步骤 · ${steps.length} 步 / 约 ${minutes} 分钟</span>
-          ${steps.length ? `<ol class="pool-steps">${steps.map((s, i) => `<li><b>${i + 1}.</b><span>${esc(s.step)}</span><em>${Number(s.minutes) || 0} 分</em><small>${esc(s.reason || '')}</small></li>`).join('')}</ol>` : '<p class="muted">暂无拆解</p>'}
+          ${steps.length ? `<ol class="pool-steps">${steps.map((x, i) => `<li><b>${i + 1}.</b><span>${esc(x.step)}</span><em>${Number(x.minutes) || 0} 分</em><small>${esc(x.reason || '')}</small></li>`).join('')}</ol>` : '<p class="muted">暂无拆解</p>'}
         </div>
         <div class="pool-block">
           <span class="pool-kicker">预计周期</span>
@@ -681,7 +802,7 @@ function renderBacklog() {
           <p class="muted">${esc(a.cycle?.reason || '')}</p>
         </div>
       </div>
-      ${skills.length ? `<div class="pool-block"><span class="pool-kicker">技能补齐</span><ul class="pool-skills">${skills.map((s) => `<li><b>${esc(s.name)}</b><em>${esc(s.level)} · ${Number(s.minutes) || 0} 分</em><span>${esc(s.suggestion)}｜${esc(s.reason)}</span></li>`).join('')}</ul></div>` : ''}
+      ${skills.length ? `<div class="pool-block"><span class="pool-kicker">技能补齐</span><ul class="pool-skills">${skills.map((x) => `<li><b>${esc(x.name)}</b><em>${esc(x.level)} · ${Number(x.minutes) || 0} 分</em><span>${esc(x.suggestion)}｜${esc(x.reason)}</span></li>`).join('')}</ul></div>` : ''}
     </div>` : '<div class="pool-empty muted">还没有分析。点「分析建议」得到拆解步骤、预计周期和技能补齐路径。</div>';
     const facts = [
       b.notes ? ['背景 / 约束', b.notes] : null,
@@ -694,8 +815,8 @@ function renderBacklog() {
       ${analysis}
       <div class="pool-actions">
         ${canUse ? `<button data-act="analyze" data-id="${esc(b.id)}" class="${a ? '' : 'primary'}">${a ? '重新分析' : '分析建议'}</button>
-        <button data-act="to-task" data-id="${esc(b.id)}" class="${a ? 'primary' : ''}">转为独立任务</button>
-        ${a ? `<button data-act="promote" data-id="${esc(b.id)}">转为计划</button>` : ''}` : ''}
+        <button data-act="to-task" data-id="${esc(b.id)}" class="${a ? 'primary' : ''}">转正任务</button>
+        ${a ? `<button data-act="promote" data-id="${esc(b.id)}">转正计划</button>` : ''}` : ''}
       </div>
       <div class="pool-actions pool-minor">
         ${canUse && a ? `<button data-act="delete-analysis" data-id="${esc(b.id)}">删除分析</button>` : ''}
@@ -703,16 +824,22 @@ function renderBacklog() {
         <button data-act="delete" data-id="${esc(b.id)}">删除记录</button>
       </div>
     </article>`;
-  }).join('') || '<div class="muted pool-none">这里还没有记录，先用上面的表单随手加一件想做的事</div>';
+  }).join('') || `<div class="muted pool-none">${tab === 'promoted' ? '还没有已转正的记录' : '这里还没有记录，先用上面的表单随手加一件想做的事'}</div>`;
   $('backlogList').querySelectorAll('button[data-act]').forEach((btn) => {
     btn.onclick = async () => {
       const act = btn.dataset.act;
-      if (act === 'delete' && !await uiConfirm('确定删除这条预备计划记录？', { danger: true, title: '删除记录' })) return;
-      if (act === 'delete-analysis' && !await uiConfirm('删除这份分析结果？删除后可重新分析。', { danger: true, title: '删除分析' })) return;
-      if (act === 'promote' && !await uiConfirm('将按分析结果生成正式计划与任务，确定转为计划？')) return;
+      const asks = {
+        analyze: '确定分析这条预备计划？会生成拆解步骤与预计周期。',
+        'delete-analysis': '删除这份分析结果？删除后可重新分析。',
+        promote: '确定转正计划？将按分析结果生成正式计划与任务。',
+        'to-task': '确定转正任务？会生成一个独立任务，功能与正常新建的任务一致。',
+        drop: '确定放弃这条预备计划？',
+        delete: '确定删除这条预备计划记录？'
+      };
+      if (!await uiConfirm(asks[act] || '确定执行此操作？', { danger: ['delete', 'delete-analysis', 'drop'].includes(act), title: '预备计划池操作' })) return;
       try {
         const r = await api(`/api/backlog/${btn.dataset.id}/${act}`, 'POST', {});
-        if (act === 'promote') uiAlert(`已转为执行计划，生成 ${r.tasks} 个任务`);
+        if (act === 'promote') uiAlert(`已转为正式计划，生成 ${r.tasks} 个任务`);
         if (act === 'to-task') uiAlert(`已转为独立任务：${r.title}`);
         await load();
       } catch (e) { uiAlert(e.message); }
@@ -728,7 +855,10 @@ function renderSuggestions() {
       <div class="title">${esc(s.content)}</div><div class="reason">为什么：${esc(s.reason)}</div>
       <div class="actions"><button data-id="${esc(s.id)}">采纳</button></div></div>`).join('') || '<div class="muted">暂无建议，添加几个任务后点「重新计算」</div>';
   $('suggestionList').querySelectorAll('button[data-id]').forEach((b) => {
-    b.onclick = async () => { try { await api(`/api/suggestions/${b.dataset.id}/accept`, 'POST', {}); await load(); } catch (e) { uiAlert(e.message); } };
+    b.onclick = async () => {
+      if (!await uiConfirm('确定采纳这条规划建议？', { title: '采纳建议' })) return;
+      try { await api(`/api/suggestions/${b.dataset.id}/accept`, 'POST', {}); await load(); } catch (e) { uiAlert(e.message); }
+    };
   });
   pagerUI('suggestions', $('suggestionList'), renderSuggestions, '条建议');
 }
@@ -736,7 +866,7 @@ function renderSuggestions() {
 // ---------- 分组菜单：同类模块收进同一菜单，PC 侧栏 / 窄屏底部 Tab ----------
 const MENU_GROUPS = [
   { key: 'desk', label: '工作台', sub: '今天要处理 · 执行台' },
-  { key: 'goal', label: '目标', sub: '目标看板 · 计划 · 任务' },
+  { key: 'goal', label: '目标', sub: '进度看板 · 计划 · 任务' },
   { key: 'collect', label: '收集', sub: '预备池 · 规划建议' },
   { key: 'review', label: '复盘', sub: '周报 · 功能改进' },
   { key: 'manage', label: '管理', sub: '个人中心 · 用户 · 日志 · 数据安全' }
@@ -784,41 +914,58 @@ function applyMenu(key) {
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 
-async function loadUsers() {
-  if (!caps.admin) return;
-  try {
-    state.users = await api('/api/admin/users');
-    const pg = pageSlice('users', byRecent(state.users));
-    $('userTable').innerHTML = pg.items.map((u) => `<tr>
+function renderUsers() {
+  const pg = pageSlice('users', byRecent(state.users || []));
+  $('userTable').innerHTML = pg.items.map((u) => `<tr>
+      <td>${u.canDelete ? `<input type="checkbox" class="user-check" value="${esc(u.userId)}" aria-label="选择 ${esc(u.username)}" />` : '<span class="muted">—</span>'}</td>
       <td class="no">${u.no}</td><td class="mono">${esc(u.username)}</td><td>${esc(u.nickname)}</td>
       <td class="mono">${esc(fmtTime(u.lastLoginAt))}</td>
       <td><span class="badge ${u.role === 'admin' ? 'badge-admin' : 'badge-user'}">${u.role === 'admin' ? '管理员' : '普通用户'}</span></td>
       <td>${u.isSuper ? '<span class="muted">超级账号</span>' : `<button data-role="${esc(u.userId)}" data-cur="${esc(u.role)}">${u.role === 'admin' ? '取消管理员' : '设为管理员'}</button>`}<button data-reset="${esc(u.userId)}">重置密码</button>${u.canDelete ? `<button class="danger-ghost" data-del-user="${esc(u.userId)}" data-name="${esc(u.username)}">删除账号</button>` : ''}</td>
-    </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无用户</td></tr>';
-    $('userTable').querySelectorAll('button[data-role]').forEach((b) => {
-      b.onclick = async () => {
-        try { await api(`/api/admin/users/${b.dataset.role}/role`, 'POST', { role: b.dataset.cur === 'admin' ? 'user' : 'admin' }); await loadUsers(); }
-        catch (e) { uiAlert(e.message); }
-      };
-    });
-    $('userTable').querySelectorAll('button[data-reset]').forEach((b) => {
-      b.onclick = async () => {
-        if (!await uiConfirm('确定重置该用户密码？重置后原会话会全部失效。', { title: '重置密码' })) return;
-        try { await api(`/api/admin/users/${b.dataset.reset}/reset-password`, 'POST', {}); uiAlert('密码已重置'); await loadUsers(); await loadResetRequests(); }
-        catch (e) { uiAlert(e.message); }
-      };
-    });
-    // 删除账号：仅超级账号可见，删除后该账号凭证、会话与业务数据一并清除
-    $('userTable').querySelectorAll('button[data-del-user]').forEach((b) => {
-      b.onclick = async () => {
-        if (!await uiConfirm(`确定删除账号「${b.dataset.name}」？删除后该账号无法再登录，其数据将一并清除。`, { danger: true, title: '删除账号' })) return;
-        try { await api(`/api/admin/users/${b.dataset.delUser}/delete`, 'POST', {}); uiAlert('账号已删除'); await loadUsers(); await loadResetRequests(); }
-        catch (e) { uiAlert(e.message); }
-      };
-    });
-    pagerUI('users', $('userTable').closest('.table-wrap'), loadUsers, '个账号');
-  } catch (e) { $('userTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
+    </tr>`).join('') || '<tr><td colspan="7" class="muted">暂无用户</td></tr>';
+  $('userTable').querySelectorAll('button[data-role]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定调整该账号的管理员权限？', { title: '调整权限' })) return;
+      try { await api(`/api/admin/users/${b.dataset.role}/role`, 'POST', { role: b.dataset.cur === 'admin' ? 'user' : 'admin' }); await loadUsers(); }
+      catch (e) { uiAlert(e.message); }
+    };
+  });
+  $('userTable').querySelectorAll('button[data-reset]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定重置该用户密码？重置后原会话会全部失效。', { title: '重置密码' })) return;
+      try { await api(`/api/admin/users/${b.dataset.reset}/reset-password`, 'POST', {}); uiAlert('密码已重置'); await loadUsers(); await loadResetRequests(); }
+      catch (e) { uiAlert(e.message); }
+    };
+  });
+  $('userTable').querySelectorAll('button[data-del-user]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm(`确定删除账号「${b.dataset.name}」？删除后该账号无法再登录，其数据将一并清除。`, { danger: true, title: '删除账号' })) return;
+      try { await api(`/api/admin/users/${b.dataset.delUser}/delete`, 'POST', {}); uiAlert('账号已删除'); await loadUsers(); await loadResetRequests(); }
+      catch (e) { uiAlert(e.message); }
+    };
+  });
+  $('userCheckAll').checked = false;
+  pagerUI('users', $('userTable').closest('.table-wrap'), renderUsers, '个账号');
 }
+async function loadUsers() {
+  if (!caps.admin) return;
+  try { state.users = await api('/api/admin/users'); renderUsers(); }
+  catch (e) { $('userTable').innerHTML = `<tr><td colspan="7" class="err">${esc(e.message)}</td></tr>`; }
+}
+$('userCheckAll').onchange = () => {
+  $('userTable').querySelectorAll('.user-check').forEach((c) => { c.checked = $('userCheckAll').checked; });
+};
+// 批量删除账号：用于一次性清掉测试留下的账号，走与单个删除相同的级联规则
+$('batchDelUsers').onclick = async () => {
+  const ids = [...$('userTable').querySelectorAll('.user-check:checked')].map((c) => c.value);
+  if (!ids.length) { uiAlert('请先勾选要删除的账号'); return; }
+  if (!await uiConfirm(`确定删除选中的 ${ids.length} 个账号？删除后这些账号的凭证、会话与业务数据将一并清除，不可恢复。`, { danger: true, title: '批量删除账号' })) return;
+  try {
+    const r = await api('/api/admin/users/batch-delete', 'POST', { ids });
+    uiAlert(`已删除 ${r.deleted.length} 个账号${r.skipped.length ? `，跳过 ${r.skipped.length} 个（超级账号或自己）` : ''}`);
+    await loadUsers(); await loadResetRequests();
+  } catch (e) { uiAlert(e.message); }
+};
 
 // 管理员：重置密码请求默认收起为隐藏菜单，有待处理请求时在菜单上显示数量通知，点击后展开列表
 function toggleResetReqPanel(force) {
@@ -838,36 +985,34 @@ function renderResetReqNotice() {
   $('resetReqToggle').classList.toggle('has-notify', pending > 0);
   $('resetReqHint').textContent = pending > 0 ? `有 ${pending} 条待处理请求，点击展开` : '暂无待处理请求';
 }
-async function loadResetRequests() {
-  if (!caps.resetReq) return;
-  try {
-    state.resetRequests = await api('/api/admin/reset-requests');
-    renderResetReqNotice();
-    const pg = pageSlice('resetReq', byRecent(state.resetRequests));
-    $('resetReqTable').innerHTML = pg.items.map((r) => `<tr>
+function renderResetRequests() {
+  const pg = pageSlice('resetReq', byRecent(state.resetRequests || []));
+  $('resetReqTable').innerHTML = pg.items.map((r) => `<tr>
       <td class="no">${r.no}</td><td class="mono">${esc(r.username)}</td><td>${esc(r.nickname)}</td>
       <td class="mono">${esc(fmtTime(r.createdAt))}</td>
       <td><span class="badge ${r.status === 'handled' ? 'badge-resolved' : 'badge-open'}">${r.status === 'handled' ? '已处理' : '待处理'}</span></td>
       <td>${r.status === 'pending' ? `<button data-handle="${esc(r.id)}">标记已处理</button><button data-goto-user="${esc(r.userId)}">去重置密码</button>` : `<span class="muted">${esc(r.handledBy || '')}</span>`}</td>
     </tr>`).join('') || '<tr><td colspan="6" class="muted">暂无重置密码请求</td></tr>';
-    $('resetReqTable').querySelectorAll('button[data-handle]').forEach((b) => {
-      b.onclick = async () => {
-        try { await api(`/api/admin/reset-requests/${b.dataset.handle}/handle`, 'POST', {}); await loadResetRequests(); }
-        catch (e) { uiAlert(e.message); }
-      };
-    });
-    $('resetReqTable').querySelectorAll('button[data-goto-user]').forEach((b) => {
-      b.onclick = () => {
-        $('userTable').scrollIntoView({ behavior: 'smooth', block: 'center' });
-        const row = [...$('userTable').querySelectorAll('button[data-reset]')].find((x) => x.dataset.reset === b.dataset.gotoUser);
-        if (row) {
-          row.focus(); row.classList.add('focus-flash');
-          setTimeout(() => row.classList.remove('focus-flash'), 1200);
-        }
-      };
-    });
-    pagerUI('resetReq', $('resetReqTable').closest('.table-wrap'), loadResetRequests, '条请求');
-  } catch (e) { $('resetReqHint').textContent = '请求列表加载失败，点击重试'; $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
+  $('resetReqTable').querySelectorAll('button[data-handle]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定把这条重置密码请求标记为已处理？', { title: '标记已处理' })) return;
+      try { await api(`/api/admin/reset-requests/${b.dataset.handle}/handle`, 'POST', {}); await loadResetRequests(); }
+      catch (e) { uiAlert(e.message); }
+    };
+  });
+  $('resetReqTable').querySelectorAll('button[data-goto-user]').forEach((b) => {
+    b.onclick = () => {
+      $('userTable').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      const row = [...$('userTable').querySelectorAll('button[data-reset]')].find((x) => x.dataset.reset === b.dataset.gotoUser);
+      if (row) { row.focus(); row.classList.add('focus-flash'); setTimeout(() => row.classList.remove('focus-flash'), 1200); }
+    };
+  });
+  pagerUI('resetReq', $('resetReqTable').closest('.table-wrap'), renderResetRequests, '条请求');
+}
+async function loadResetRequests() {
+  if (!caps.resetReq) return;
+  try { state.resetRequests = await api('/api/admin/reset-requests'); renderResetReqNotice(); renderResetRequests(); }
+  catch (e) { $('resetReqHint').textContent = '请求列表加载失败，点击重试'; $('resetReqTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
 // 功能改进编辑：复用上方表单，问题描述与期望结果都可修改，不再用弹窗只改一项
@@ -890,42 +1035,54 @@ function enterReqEdit(id) {
   $('reqDescription').focus();
 }
 
-async function loadRequests() {
-  if (!caps.requests) return;
-  try {
-    state.requests = await api('/api/requests');
-    const pg = pageSlice('requests', byRecent(state.requests));
-    $('requestTable').innerHTML = pg.items.map((r) => `<tr>
+function renderRequests() {
+  const all = state.requests || [];
+  const tab = tabState.requests;
+  const shown = all.filter((r) => tab === 'resolved' ? r.status === 'resolved' : r.status !== 'resolved');
+  refreshTabCounts({ 'cnt-req-open': all.filter((r) => r.status !== 'resolved').length, 'cnt-req-resolved': all.filter((r) => r.status === 'resolved').length });
+  const pg = pageSlice('requests', byRecent(shown));
+  $('requestTable').innerHTML = pg.items.map((r) => `<tr>
       <td class="no">${r.no}</td><td>${esc(r.author)}${r.mine ? ' <span class="muted">(我)</span>' : ''}</td>
       <td class="cell-long">${longCell(r.description)}</td><td class="cell-long">${longCell(r.expected || '—')}</td>
       <td><span class="badge ${r.status === 'resolved' ? 'badge-resolved' : 'badge-open'}">${r.status === 'resolved' ? '已解决' : '待处理'}</span></td>
       <td>${r.canResolve ? `<button data-resolve="${esc(r.id)}">已解决</button>` : ''}${r.canActivate ? `<button data-activate="${esc(r.id)}">激活</button>` : ''}${r.canEdit ? `<button data-edit="${esc(r.id)}">编辑</button><button data-del-req="${esc(r.id)}">删除</button>` : ''}</td>
-    </tr>`).join('') || '<tr><td colspan="6" class="muted">还没有改进建议，欢迎提交第一条</td></tr>';
-    bindLongToggles($('requestTable'));
-    $('requestTable').querySelectorAll('button[data-resolve]').forEach((b) => {
-      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); } };
-    });
-    // 激活：验证已解决的建议未实际解决时，退回未解决态，按钮与状态恢复一致
-    $('requestTable').querySelectorAll('button[data-activate]').forEach((b) => {
-      b.onclick = async () => { try { await api(`/api/requests/${b.dataset.activate}/activate`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); } };
-    });
-    $('requestTable').querySelectorAll('button[data-edit]').forEach((b) => {
-      b.onclick = () => enterReqEdit(b.dataset.edit);
-    });
-    $('requestTable').querySelectorAll('button[data-del-req]').forEach((b) => {
-      b.onclick = async () => {
-        if (!await uiConfirm('确定删除这条建议？', { danger: true, title: '删除建议' })) return;
-        try { await api(`/api/requests/${b.dataset.delReq}/delete`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); }
-      };
-    });
-    pagerUI('requests', $('requestTable').closest('.table-wrap'), loadRequests, '条建议');
-  } catch (e) { $('requestTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
+    </tr>`).join('') || `<tr><td colspan="6" class="muted">${tab === 'resolved' ? '还没有已解决的建议' : '还没有改进建议，欢迎提交第一条'}</td></tr>`;
+  bindLongToggles($('requestTable'));
+  $('requestTable').querySelectorAll('button[data-resolve]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定把这条建议标记为已解决？', { title: '标记已解决' })) return;
+      try { await api(`/api/requests/${b.dataset.resolve}/resolve`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); }
+    };
+  });
+  $('requestTable').querySelectorAll('button[data-activate]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定激活这条建议，退回待解决状态？', { title: '激活建议' })) return;
+      try { await api(`/api/requests/${b.dataset.activate}/activate`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); }
+    };
+  });
+  $('requestTable').querySelectorAll('button[data-edit]').forEach((b) => { b.onclick = () => enterReqEdit(b.dataset.edit); });
+  $('requestTable').querySelectorAll('button[data-del-req]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定删除这条建议？', { danger: true, title: '删除建议' })) return;
+      try { await api(`/api/requests/${b.dataset.delReq}/delete`, 'POST', {}); await loadRequests(); } catch (e) { uiAlert(e.message); }
+    };
+  });
+  pagerUI('requests', $('requestTable').closest('.table-wrap'), renderRequests, '条建议');
+}
+async function loadRequests() {
+  if (!caps.requests) return;
+  try { state.requests = await api('/api/requests'); renderRequests(); }
+  catch (e) { $('requestTable').innerHTML = `<tr><td colspan="6" class="err">${esc(e.message)}</td></tr>`; }
 }
 
 // ---------- 目标看板：完成率 / 连续打卡 / 预计完成日 / 提前或拖后 / 配色 / 移动顺序 ----------
 function renderGoalBoard() {
-  // 目标看板按计划创建时间倒序；关联计划里的 created_at 作为排序依据
-  const goals = byRecent((state.goals || []).map((g) => ({ ...g, createdAt: planOf(g.planId)?.created_at })));
+  const raw = state.goals || [];
+  const choice = $('goalSort').value;
+  let goals;
+  if (choice === 'priority') goals = [...raw].sort((a, b) => (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1));
+  else if (choice === 'due') goals = byDueDate(raw.map((g) => ({ ...g, target_date: g.dueDate })));
+  else goals = byRecent(raw.map((g) => ({ ...g, createdAt: planOf(g.planId)?.created_at })));
   const pg = pageSlice('goals', goals);
   $('goalBoard').innerHTML = pg.items.length ? pg.items.map((g, i) => {
     const finish = g.finishDelta == null ? '' : g.finishDelta > 0
@@ -936,7 +1093,6 @@ function renderGoalBoard() {
     return `<div class="goal-card c-${esc(g.color)}" data-goal="${esc(g.planId)}">
       <div class="goal-top"><span class="goal-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
         <div class="goal-name"><b>${esc(g.title)}</b>${priorityTag(g.priority)}</div>
-        <div class="goal-mv"><button data-goal-move="up" data-goal-id="${esc(g.planId)}" title="上移">↑</button><button data-goal-move="down" data-goal-id="${esc(g.planId)}" title="下移">↓</button></div>
       </div>
       <div class="goal-rate"><div class="goal-rate-num">${g.rate}<small>%</small></div>
         <div class="goal-bar"><i data-goal-w="${Math.min(100, Math.round(g.rate / 5) * 5)}"></i></div>
@@ -949,18 +1105,13 @@ function renderGoalBoard() {
         <button data-goal-adjust="${esc(g.planId)}">调整计划</button></div>
     </div>`;
   }).join('') : '<div class="muted">还没有目标。在「计划」里新建一个有开始日与截止日的目标，进度会出现在这里。</div>';
-  $('goalBoard').querySelectorAll('button[data-goal-move]').forEach((b) => {
-    b.onclick = async () => {
-      try { await api(`/api/plans/${b.dataset.goalId}/move`, 'POST', { direction: b.dataset.goalMove }); await load(); }
-      catch (e) { uiAlert(e.message); }
-    };
-  });
   $('goalBoard').querySelectorAll('button[data-goal-adjust]').forEach((b) => {
     b.onclick = async () => {
       const g = (state.goals || []).find((x) => x.planId === b.dataset.goalAdjust);
       if (!g) return;
       const v = await uiPrompt('新的截止日', g.dueDate || localDay(), dateInputOpt('调整截止日'));
       if (!v) return;
+      if (!await uiConfirm(`确定把截止日调整到 ${v}？`, { title: '调整截止日' })) return;
       try { await api(`/api/plans/${b.dataset.goalAdjust}/meta`, 'POST', { targetDate: `${v}T18:00` }); await load(); }
       catch (e) { uiAlert(e.message); }
     };
@@ -1005,7 +1156,7 @@ async function load() {
     // 统一刷新入口：所有渲染函数互不调用，按固定顺序读取最新 state 后各自渲染（单向调用链）
     renderOverview(); renderDueCountdown(); renderWeekStrip();
     renderPlans(); renderExecTaskList(); renderTaskList();
-    renderToday(); renderBacklog(); renderSuggestions(); renderExecution();
+    renderToday(); renderSoon(); renderBacklog(); renderSuggestions(); renderExecution();
     renderGoalBoard(); renderWeekly();
     // 操作后数据刷新仍停留在用户正在查看的历史周，不跳回本周
     if (weeklyWeek && state.weekly && state.weekly.weekStart !== weeklyWeek) await loadWeekly(weeklyWeek);
@@ -1022,6 +1173,9 @@ function showAuth(msg = '') {
   $('appMain').hidden = true;
   document.querySelector('.app-header').hidden = true;
   $('profileSection').hidden = true;
+  // 长时间不操作被踢回登录页时，主界面的侧栏 / 底部 Tab 必须一并隐藏
+  $('sideNav').hidden = true;
+  $('mobileTabs').hidden = true;
   $('authErr').textContent = msg || '';
   switchAuth('login');
 }
@@ -1062,6 +1216,10 @@ $('forgotCancel').onclick = () => switchAuth('login');
 $('forgotSubmit').onclick = async () => {
   const username = $('forgotUser').value.trim();
   $('forgotErr').textContent = '';
+  const miss = [];
+  if (!username) miss.push('账号');
+  if (!$('forgotCaptcha').value.trim()) miss.push('验证码');
+  if (miss.length) { $('forgotErr').textContent = `请填写${miss.join('、')}`; return; }
   if (!USER_RE.test(username)) { $('forgotErr').textContent = '请输入有效的账号名（2–40 位）'; return; }
   await withLoading($('forgotSubmit'), '提交中…', async () => {
     try {
@@ -1087,6 +1245,11 @@ $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = { username: $('authUser').value.trim(), password: $('authPass').value, captchaId: $('captchaImg').dataset.id, captchaText: $('authCaptcha').value };
   $('authErr').textContent = '';
+  const miss = [];
+  if (!body.username) miss.push('账号');
+  if (!body.password) miss.push('密码');
+  if (!body.captchaText.trim()) miss.push('验证码');
+  if (miss.length) { $('authErr').textContent = `请填写${miss.join('、')}`; return; }
   if (!USER_RE.test(body.username)) { $('authErr').textContent = '账号需为 2–40 位中文、字母、数字或下划线'; return; }
   try { await api('/api/auth/login', 'POST', body); await enterApp(); }
   catch (err) { $('authErr').textContent = err.message; refreshCaptcha('auth'); }
@@ -1099,6 +1262,13 @@ $('registerForm').addEventListener('submit', async (e) => {
     captchaId: $('regCaptchaImg').dataset.id, captchaText: $('regCaptcha').value
   };
   $('regErr').textContent = '';
+  const miss = [];
+  if (!body.username) miss.push('账号');
+  if (!body.nickname) miss.push('昵称');
+  if (!body.password) miss.push('密码');
+  if (!body.confirmPassword) miss.push('确认密码');
+  if (!body.captchaText.trim()) miss.push('验证码');
+  if (miss.length) { $('regErr').textContent = `请填写${miss.join('、')}`; return; }
   if (!USER_RE.test(body.username)) { $('regErr').textContent = '账号需为 2–40 位中文、字母、数字或下划线'; return; }
   if (body.nickname.length < 1 || body.nickname.length > 24 || /[<>"'&\r\n]/.test(body.nickname)) { $('regErr').textContent = '昵称需为 1–24 个字符，且不能包含特殊符号'; return; }
   const pe = pwdErr(body.password);
@@ -1126,6 +1296,7 @@ function closeProfileView() { applyMenu(); }
 $('profileOpen').onclick = () => $('profileSection').hidden ? showProfileView() : closeProfileView();
 $('profileClose').onclick = closeProfileView;
 $('saveNicknameBtn').onclick = async () => {
+  if (!await uiConfirm('确定保存新昵称？', { title: '保存昵称' })) return;
   try {
     const r = await api('/api/account/nickname', 'POST', { nickname: $('profileNickname').value.trim() });
     state.account.nickname = r.nickname;
@@ -1135,6 +1306,7 @@ $('saveNicknameBtn').onclick = async () => {
 };
 $('openPwdBtn').onclick = () => { $('pwdBox').hidden = false; refreshCaptcha('profile'); };
 $('changePwdBtn').onclick = async () => {
+  if (!await uiConfirm('确定修改密码？修改后下次登录需使用新密码。', { title: '修改密码' })) return;
   const newPassword = $('profileNewPwd').value;
   const pe = pwdErr(newPassword);
   if (pe) { $('profileErr').textContent = pe; return; }
@@ -1149,6 +1321,7 @@ $('changePwdBtn').onclick = async () => {
   } catch (e) { $('profileErr').textContent = e.message; refreshCaptcha('profile'); }
 };
 $('logoutBtn').onclick = async () => {
+  if (!await uiConfirm('确定退出登录？', { title: '退出登录' })) return;
   try { await api('/api/auth/logout', 'POST', {}); } catch { /* ignore */ }
   $('authUser').value = ''; $('authPass').value = '';
   showAuth();
@@ -1162,14 +1335,14 @@ function toggleForm(form, btn, openLabel, closeLabel) {
   btn.setAttribute('aria-expanded', String(willOpen));
   if (willOpen) { const first = form.querySelector('input:not([type=hidden]), select, textarea'); if (first) first.focus(); }
 }
-$('addPlanBtn').onclick = () => toggleForm($('planForm'), $('addPlanBtn'), '+ 新建计划', '收起表单');
-$('addTaskBtn').onclick = () => toggleForm($('taskForm'), $('addTaskBtn'), '+ 新建任务', '收起表单');
+$('addPlanBtn').onclick = () => { if (editingPlanId) { exitPlanEdit(); return; } toggleForm($('planForm'), $('addPlanBtn'), '+ 新建计划', '收起表单'); };
+$('addTaskBtn').onclick = () => { if (editingTaskId) { exitTaskEdit(); return; } toggleForm($('taskForm'), $('addTaskBtn'), '+ 新建任务', '收起表单'); };
 document.querySelectorAll('[data-close-form]').forEach((btn) => {
   btn.onclick = () => {
     const form = $(btn.dataset.closeForm);
     form.hidden = true;
-    if (form === $('planForm')) $('addPlanBtn').textContent = '+ 新建计划';
-    if (form === $('taskForm')) $('addTaskBtn').textContent = '+ 新建任务';
+    if (form === $('planForm')) { $('addPlanBtn').textContent = '+ 新建计划'; exitPlanEdit(); }
+    if (form === $('taskForm')) { $('addTaskBtn').textContent = '+ 新建任务'; exitTaskEdit(); }
   };
 });
 function addStepInput(value = '') {
@@ -1195,58 +1368,109 @@ $('toggleSteps').onclick = () => {
   if (open && !$('stepsInputs').children.length) addStepInput();
 };
 $('addStepBtn').onclick = () => addStepInput();
-// 截止日决定显示哪一组可选字段：当天 → 预估时长（关联执行台倒计时与今日清单）；
-// 未来 → 分步完成入口；过去 → 两者都不显示。切换日期时同步折叠分步框，避免残留隐藏输入。
+// 新建任务不再填时间信息；「分步完成」对所有任务可用，输入框默认隐藏，点击后才展开且非必填。
 function syncTaskFields() {
-  const day = $('taskDue').value || localDay();
-  const today = localDay();
-  const isToday = day === today;
-  const isFuture = day > today;
-  $('estimateField').hidden = !isToday;
-  $('stepsField').hidden = !isFuture;
-  if (!isFuture) {
-    $('stepsBox').hidden = true;
-    $('toggleSteps').setAttribute('aria-expanded', 'false');
-    $('toggleSteps').textContent = '分步完成';
-  }
+  $('stepsBox').hidden = true;
+  $('toggleSteps').setAttribute('aria-expanded', 'false');
+  $('toggleSteps').textContent = '分步完成';
 }
 $('taskDue').onchange = syncTaskFields;
+// ---------- 编辑：复用新建表单，提交走 meta 接口做增量更新 ----------
+function exitPlanEdit() {
+  editingPlanId = null;
+  $('planForm').querySelector('button[type=submit]').textContent = '保存计划';
+  $('addPlanBtn').textContent = '+ 新建计划';
+  $('planTitle').value = ''; $('planGoalTotal').value = ''; $('planGoalUnit').value = '';
+}
+function enterPlanEdit(id) {
+  const p = planOf(id); if (!p) return;
+  editingPlanId = id;
+  $('planTitle').value = p.title || '';
+  $('planPriority').value = p.priority || 'normal';
+  $('planColor').value = p.color || 'teal';
+  $('planStart').value = dateOnly(p.start_at) || '';
+  $('planEnd').value = dateOnly(p.target_date) || '';
+  $('planGoalTotal').value = p.goal_total || '';
+  $('planGoalUnit').value = p.goal_unit || '';
+  $('planForm').hidden = false;
+  $('planForm').querySelector('button[type=submit]').textContent = '保存修改';
+  $('addPlanBtn').textContent = '取消编辑';
+  $('planForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('planTitle').focus();
+}
+function exitTaskEdit() {
+  editingTaskId = null;
+  $('taskForm').querySelector('button[type=submit]').textContent = '保存任务';
+  $('addTaskBtn').textContent = '+ 新建任务';
+  $('taskTitle').value = ''; $('taskDue').value = localDay();
+  $('stepsInputs').innerHTML = ''; syncTaskFields();
+}
+function enterTaskEdit(id) {
+  const t = taskById(id); if (!t) return;
+  editingTaskId = id;
+  $('taskPlan').value = t.plan_id && !String(t.plan_id).startsWith('inbox-') ? t.plan_id : '';
+  $('taskTitle').value = t.title || '';
+  $('taskPriority').value = t.priority || 'normal';
+  $('taskColor').value = t.color || 'teal';
+  $('taskDue').value = dateOnly(t.due_at) || localDay();
+  $('taskForm').hidden = false;
+  $('taskForm').querySelector('button[type=submit]').textContent = '保存修改';
+  $('addTaskBtn').textContent = '取消编辑';
+  $('stepsInputs').innerHTML = ''; syncTaskFields();
+  $('taskForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('taskTitle').focus();
+}
 
 // ---------- 主流程事件 ----------
 // 日期（YYYY-MM-DD）→ 北京时间当天 18:00 截止的 ISO，后端按真实日期参与连续天数与推算
-const dueIsoFromDay = (day) => `${day}T10:00:00.000Z`;
+const dueIsoFromDay = (day) => `${day}T01:00:00.000Z`;
 $('planForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const startDay = $('planStart').value, endDay = $('planEnd').value;
-  if (startDay && endDay && endDay < startDay) { uiAlert('截止日不能早于开始日'); return; }
+  if (!startDay || !endDay) { uiAlert('请填写开始日与截止日'); return; }
+  if (endDay < startDay) { uiAlert('截止日不能早于开始日'); return; }
+  if (!await uiConfirm(editingPlanId ? '确定保存计划修改？' : '确定新建这个计划？', { title: editingPlanId ? '保存修改' : '新建计划' })) return;
+  const payload = {
+    title: $('planTitle').value, priority: $('planPriority').value, color: $('planColor').value,
+    startDate: `${startDay}T09:00`, targetDate: `${endDay}T18:00`,
+    goalTotal: Number($('planGoalTotal').value) || 0, goalUnit: $('planGoalUnit').value.trim()
+  };
   try {
-    await api('/api/plans', 'POST', {
-      title: $('planTitle').value, priority: $('planPriority').value, color: $('planColor').value,
-      startDate: startDay ? `${startDay}T09:00` : null,
-      targetDate: endDay ? `${endDay}T18:00` : localDay(),
-      goalTotal: Number($('planGoalTotal').value) || 0, goalUnit: $('planGoalUnit').value.trim()
-    });
-    $('planTitle').value = ''; $('planGoalTotal').value = ''; $('planGoalUnit').value = '';
-    toggleForm($('planForm'), $('addPlanBtn'), '+ 新建计划', '收起表单');
+    if (editingPlanId) await api(`/api/plans/${editingPlanId}/meta`, 'POST', payload);
+    else await api('/api/plans', 'POST', payload);
+    const wasEdit = editingPlanId;
+    exitPlanEdit();
+    $('planForm').hidden = true;
+    $('addPlanBtn').textContent = '+ 新建计划';
     await load();
+    if (!wasEdit) uiAlert('计划已创建');
   } catch (err) { uiAlert(err.message); }
 });
 $('taskForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const steps = [...$('stepsInputs').querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
   const day = $('taskDue').value || localDay();
+  if (!$('taskTitle').value.trim()) { uiAlert('请填写任务名称'); return; }
+  if (!await uiConfirm(editingTaskId ? '确定保存任务修改？' : '确定新建这个任务？', { title: editingTaskId ? '保存修改' : '新建任务' })) return;
   try {
-    const r = await api('/api/tasks', 'POST', {
-      planId: $('taskPlan').value, title: $('taskTitle').value, steps,
-      estimateMinutes: day === localDay() ? (Number($('taskEstimate').value) || 25) : 25,
-      priority: $('taskPriority').value, color: $('taskColor').value,
-      dueAt: dueIsoFromDay(day)
-    });
-    $('taskTitle').value = ''; $('taskDue').value = localDay();
-    $('stepsInputs').innerHTML = ''; $('stepsBox').hidden = true; $('toggleSteps').textContent = '分步完成';
-    syncTaskFields();
-    toggleForm($('taskForm'), $('addTaskBtn'), '+ 新建任务', '收起表单');
-    currentTaskId = r.id;
+    let newId = null;
+    if (editingTaskId) {
+      await api(`/api/tasks/${editingTaskId}/meta`, 'POST', {
+        title: $('taskTitle').value, priority: $('taskPriority').value, color: $('taskColor').value, dueDate: day
+      });
+    } else {
+      const r = await api('/api/tasks', 'POST', {
+        planId: $('taskPlan').value, title: $('taskTitle').value, steps,
+        estimateMinutes: 25, priority: $('taskPriority').value, color: $('taskColor').value,
+        dueAt: dueIsoFromDay(day)
+      });
+      newId = r.id;
+    }
+    const wasEdit = editingTaskId;
+    exitTaskEdit();
+    $('taskForm').hidden = true;
+    $('addTaskBtn').textContent = '+ 新建任务';
+    if (newId) currentTaskId = newId;
     await load();
   } catch (err) { uiAlert(err.message); }
 });
@@ -1254,6 +1478,8 @@ document.querySelectorAll('.controls button').forEach((b) => {
   b.onclick = async () => {
     const id = currentTaskId;
     if (!id) { uiAlert('请先从上方任务列表选择任务'); return; }
+    const actNames = { start: '开始', pause: '暂停', resume: '继续', delay: '延期 10 分钟', complete: '完成', void: '作废' };
+    if (!await uiConfirm(`确定「${actNames[b.dataset.act] || b.dataset.act}」当前任务？`, { title: '执行台操作', danger: b.dataset.act === 'void' })) return;
     try {
       const result = await api(`/api/tasks/${id}/${b.dataset.act}`, 'POST', {});
       if (b.dataset.act === 'complete') summaryCache[id] = result.summary;
@@ -1265,6 +1491,7 @@ document.querySelectorAll('.controls button').forEach((b) => {
 $('backlogForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   try {
+    if (!await uiConfirm('确定把这件事加入预备池？', { title: '加入预备池' })) return;
     await api('/api/backlog', 'POST', { title: $('backlogTitle').value, urgency: $('backlogUrgency').value, priority: $('backlogPriority').value, notes: $('backlogNotes').value, desiredOutcome: $('backlogOutcome').value });
     $('backlogTitle').value = ''; $('backlogNotes').value = ''; $('backlogOutcome').value = '';
     await load();
@@ -1277,6 +1504,7 @@ $('requestForm').addEventListener('submit', async (e) => {
   const expected = $('reqExpected').value.trim();
   if (description.length < 4 || description.length > 2000) { uiAlert('问题描述需为 4–2000 字'); return; }
   if (expected.length > 2000) { uiAlert('期望结果不能超过 2000 字'); return; }
+  if (!await uiConfirm(editingReqId ? '确定保存建议修改？' : '确定提交这条建议？', { title: editingReqId ? '保存修改' : '提交建议' })) return;
   try {
     await withLoading($('reqSubmit'), editingReqId ? '保存中…' : '提交中…', () => editingReqId
       ? api(`/api/requests/${editingReqId}/update`, 'POST', { description, expected })
@@ -1294,15 +1522,19 @@ $('poolFilters').querySelectorAll('button[data-pool-filter]').forEach((btn) => {
     renderBacklog();
   };
 });
-$('refreshUsers').onclick = loadUsers;
+$('refreshUsers').onclick = () => loadUsers();
 $('refreshResetReq').onclick = loadResetRequests;
-$('refreshSuggestions').onclick = async () => { try { await api('/api/suggestions/refresh', 'POST', {}); await load(); } catch (e) { uiAlert(e.message); } };
+$('refreshSuggestions').onclick = async () => {
+  if (!await uiConfirm('确定重新计算规划建议？', { title: '重新计算' })) return;
+  try { await api('/api/suggestions/refresh', 'POST', {}); await load(); } catch (e) { uiAlert(e.message); }
+};
 $('planSort').onchange = renderPlans;
 $('taskSort').onchange = renderTaskList;
 // 周报：历史周切换、四栏保存、一键生成含环比与四栏的周报文本
 $('refreshGoals').onclick = () => load();
 $('weekSelect').onchange = () => { weeklyWeek = $('weekSelect').value; loadWeekly(weeklyWeek); };
 $('saveWeekly').onclick = async () => {
+  if (!await uiConfirm('确定保存本周周报四栏内容？', { title: '保存周报' })) return;
   const week = state.weekly?.weekStart || localDay();
   try {
     state.weekly = await api('/api/weekly', 'POST', {
@@ -1314,6 +1546,7 @@ $('saveWeekly').onclick = async () => {
   } catch (e) { uiAlert(e.message); }
 };
 $('genWeeklyText').onclick = async () => {
+  if (!await uiConfirm('确定保存四栏内容并生成周报文本？', { title: '生成周报文本' })) return;
   const week = state.weekly?.weekStart || localDay();
   try {
     state.weekly = await api('/api/weekly', 'POST', {
@@ -1346,23 +1579,25 @@ $('genWeeklyText').onclick = async () => {
 setInterval(() => { if (!$('appMain').hidden && currentTaskId) renderExecution(); }, 500);
 
 // ---------- 备份 / 引擎状态 ----------
+function renderBackups() {
+  const pg = pageSlice('backups', byRecent(state.backups || []));
+  $('backupList').innerHTML = pg.items.map((b) => `<div class="item"><div>${esc(fmtTime(b.createdAt))} <span class="muted">· ${(b.size / 1024).toFixed(1)} KB</span></div><div class="item-actions"><button data-restore="${esc(b.name)}">恢复到此备份</button></div></div>`).join('') || '<div class="muted">暂无备份</div>';
+  $('backupList').querySelectorAll('button[data-restore]').forEach((btn) => {
+    btn.onclick = async () => {
+      if (!await uiConfirm('恢复后当前数据会被该备份覆盖（恢复前会先自动备份当前状态）。确定恢复？', { title: '恢复备份' })) return;
+      try { await api('/api/restore', 'POST', { name: btn.dataset.restore }); await enterApp(); uiAlert('已恢复'); } catch (e) { uiAlert(e.message); }
+    };
+  });
+  pagerUI('backups', $('backupList'), renderBackups, '份备份');
+}
 async function loadBackups() {
-  try {
-    const list = await api('/api/backups');
-    const pg = pageSlice('backups', byRecent(list));
-    $('backupList').innerHTML = pg.items.map((b) => `<div class="item"><div>${esc(fmtTime(b.createdAt))} <span class="muted">· ${(b.size / 1024).toFixed(1)} KB</span></div><div class="item-actions"><button data-restore="${esc(b.name)}">恢复到此备份</button></div></div>`).join('') || '<div class="muted">暂无备份</div>';
-    $('backupList').querySelectorAll('button[data-restore]').forEach((btn) => {
-      btn.onclick = async () => {
-        if (!await uiConfirm('恢复后当前数据会被该备份覆盖（恢复前会先自动备份当前状态）。确定恢复？', { title: '恢复备份' })) return;
-        try { await api('/api/restore', 'POST', { name: btn.dataset.restore }); await enterApp(); uiAlert('已恢复'); } catch (e) { uiAlert(e.message); }
-      };
-    });
-    pagerUI('backups', $('backupList'), loadBackups, '份备份');
-  } catch { /* guarded */ }
+  try { state.backups = await api('/api/backups'); renderBackups(); }
+  catch { /* guarded */ }
 }
 $('exportBtn').onclick = async () => {
   const pwd = $('exportPwd').value;
   if (pwd.length < 6) { uiAlert('备份密码至少 6 位'); return; }
+  if (!await uiConfirm('确定导出当前账号的加密备份？', { title: '导出加密备份' })) return;
   try {
     const r = await api('/api/export', 'POST', { password: pwd });
     const blob = new Blob([JSON.stringify(r.blob)], { type: 'application/json' });
@@ -1373,12 +1608,16 @@ $('exportBtn').onclick = async () => {
 $('importBtn').onclick = async () => {
   const file = $('importFile').files[0];
   if (!file) { uiAlert('请先选择备份文件'); return; }
+  if (!await uiConfirm(`确定以「${$('importMode').value === 'replace' ? '替换（清空）' : '合并'}」方式导入备份？`, { title: '导入备份' })) return;
   try {
     const r = await api('/api/import', 'POST', { blob: JSON.parse(await file.text()), password: $('importPwd').value, mode: $('importMode').value });
     await enterApp(); uiAlert(`导入完成：${Object.entries(r.counts).map(([k, v]) => `${k} ${v} 条`).join('，')}`);
   } catch (e) { uiAlert(e.message); }
 };
-$('backupNow').onclick = async () => { try { await api('/api/backup', 'POST', {}); await loadBackups(); uiAlert('已生成备份'); } catch (e) { uiAlert(e.message); } };
+$('backupNow').onclick = async () => {
+  if (!await uiConfirm('确定立即生成一份自动备份？', { title: '立即备份' })) return;
+  try { await api('/api/backup', 'POST', {}); await loadBackups(); uiAlert('已生成备份'); } catch (e) { uiAlert(e.message); }
+};
 
 // ---------- 登录日志 / 操作日志（仅管理员） ----------
 const EVENT_NAMES = {
@@ -1389,16 +1628,20 @@ const EVENT_NAMES = {
   ADMIN_DELETE_USER: '删除账号'
 };
 let logCategory = 'login';
+function renderLogs() {
+  const pg = pageSlice('logs', byRecent(state.logItems || []));
+  $('logTable').innerHTML = pg.items.length
+    ? pg.items.map((x) => `<tr><td class="mono">${esc(fmtTime(x.createdAt))}</td><td>${esc(x.username || '—')}</td><td>${esc(EVENT_NAMES[x.event] || x.event)}</td><td class="muted">${esc(x.detail || '')}</td><td class="mono">${esc(x.ip || '')}</td></tr>`).join('')
+    : '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
+  pagerUI('logs', $('logTable').closest('.table-wrap'), renderLogs, '条记录');
+}
 async function loadLogs() {
   if (!caps.logs) return;
   const all = $('logAll').checked ? '&scope=all' : '';
   try {
     const r = await api(`/api/logs/events?category=${logCategory}${all}`);
-    const pg = pageSlice('logs', byRecent(r.items));
-    $('logTable').innerHTML = pg.items.length
-      ? pg.items.map((x) => `<tr><td class="mono">${esc(fmtTime(x.createdAt))}</td><td>${esc(x.username || '—')}</td><td>${esc(EVENT_NAMES[x.event] || x.event)}</td><td class="muted">${esc(x.detail || '')}</td><td class="mono">${esc(x.ip || '')}</td></tr>`).join('')
-      : '<tr><td colspan="5" class="muted">暂无记录</td></tr>';
-    pagerUI('logs', $('logTable').closest('.table-wrap'), loadLogs, '条记录');
+    state.logItems = r.items || [];
+    renderLogs();
   } catch (e) { $('logTable').innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`; }
 }
 function switchLogTab(cat) {
@@ -1460,6 +1703,8 @@ async function enterApp() {
   // 管理员默认查看全部账号的操作记录，避免只看到自己而误以为日志没有更新
   if (caps.logs) $('logAll').checked = true;
   renderHeaderNav();
+  bindSubTabs();
+  applySecurityTab();
   applyMenu('desk');
   try { const s = await api('/api/status'); $('securityStatus').textContent = s.locked ? '已锁定' : s.hasPassword ? '已加密' : '未加密'; } catch { $('securityStatus').textContent = '状态未知'; }
   await load();

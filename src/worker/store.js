@@ -392,7 +392,7 @@ function deleteAccountCascade(targetId) {
   db.prepare('UPDATE plans SET parent_id = NULL WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM plans WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM backlog_items WHERE user_id = ?').run(targetId);
-  for (const table of ['suggestions', 'snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions']) {
+  for (const table of ['suggestions', 'snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions', 'task_checkins', 'weekly_reports']) {
     db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(targetId);
   }
   db.prepare('DELETE FROM accounts WHERE user_id = ?').run(targetId);
@@ -670,7 +670,13 @@ const dayMs = (d) => Date.parse(`${String(d).slice(0, 10)}T00:00:00Z`);
 const dayAdd = (d, n) => new Date(dayMs(d) + n * DAY_MS).toISOString().slice(0, 10);
 const dayDiff = (a, b) => Math.round((dayMs(a) - dayMs(b)) / DAY_MS);
 const weekStartOf = (d) => { const w = new Date(dayMs(d)).getUTCDay(); return dayAdd(d, -((w + 6) % 7)); }; // 周一为一周起点
-const dayOfIso = (iso) => iso ? new Date(Date.parse(iso) + 8 * 3600 * 1000).toISOString().slice(0, 10) : null;
+const dayOfIso = (iso) => {
+  if (!iso) return null;
+  const v = String(iso);
+  // 无时区标记的 datetime-local（计划时间段）本身就是本地日历日，不能再加 8 小时跨日
+  if (!/([Zz]|[+-]\d{2}:?\d{2})$/.test(v)) return v.slice(0, 10);
+  return new Date(Date.parse(v) + 8 * 3600 * 1000).toISOString().slice(0, 10);
+};
 
 // 连续打卡：每周（周一起）自动允许 1 个休息日；本周第一次漏打卡不中断，第二次才断。
 // 今天尚未打卡不计为漏（当天还没结束），从今天/昨天往前回退。
@@ -736,24 +742,32 @@ function todayCardsFor(uid, plans, tasks, rows, today) {
   const yesterday = dayAdd(today, -1);
   const restAvailable = missed.length <= 1; // 本周第一次漏打卡用休息日，第二次才断
   const yesterdayMissed = missed.includes(yesterday);
-  const cards = [];
+  const cards = [], soon = [];
   for (const t of tasks) {
     if (t.status === 'done' || t.status === 'voided' || t.status === 'skipped') continue;
     const due = dayOfIso(t.due_at || t.adjusted_due_at);
-    if (!due || dayDiff(due, today) > 3) continue;
-    const overdue = Math.max(0, dayDiff(today, due));
+    if (!due) continue;
+    const gap = dayDiff(due, today);
+    // 今天要处理只放逾期与今天截止的任务；未来 1~2 天归入「临近」隐藏菜单
+    if (gap > 2) continue;
+    const overdue = Math.max(0, -gap);
     const plan = plans.find((p) => p.id === t.plan_id);
-    cards.push({
+    const card = {
       taskId: t.id, title: t.title, due, overdue, priority: t.priority, color: t.color || 'teal',
       planId: t.plan_id || '', planTitle: plan ? plan.title : '独立任务',
       pinned: yesterdayMissed,
       tone: yesterdayMissed ? (restAvailable ? 'rest' : 'roll') : (overdue > 0 ? 'overdue' : 'normal'),
       restUsed: yesterdayMissed && restAvailable,
-      streak: streakWithRest(daySet, today)
-    });
+      streak: streakWithRest(daySet, today),
+      goalUnit: plan && plan.goal_unit ? plan.goal_unit : '',
+      estimateMinutes: Number(t.estimate_minutes) || 25
+    };
+    if (gap > 0) { card.dday = gap; soon.push(card); } else cards.push(card);
   }
-  cards.sort((a, b) => (b.pinned - a.pinned) || (b.overdue - a.overdue) || String(a.due).localeCompare(String(b.due)));
-  return { cards, yesterdayMissed, restAvailable, missedThisWeek: missed.length, streak: streakWithRest(daySet, today) };
+  const byPriority = (a, b) => (b.pinned - a.pinned) || (b.overdue - a.overdue) || String(a.due).localeCompare(String(b.due));
+  cards.sort(byPriority);
+  soon.sort((a, b) => String(a.due).localeCompare(String(b.due)));
+  return { cards, soon, yesterdayMissed, restAvailable, missedThisWeek: missed.length, streak: streakWithRest(daySet, today) };
 }
 // 周报汇总：周一到周日的投入量、打卡天数、分钟数 + 上周同口径环比
 function weekAgg(rows, weekStart) {
@@ -816,7 +830,7 @@ function bootstrap(uid) {
   const todayCards = todayCardsFor(uid, withTasks, allTasks, rows, today);
   return {
     user, plans: withTasks, standaloneTasks, steps,
-    goals, todayCards, checkins: rows.filter((r) => r.day >= dayAdd(today, -60)),
+    goals, todayCards, soonCards: todayCards.soon || [], checkins: rows.filter((r) => r.day >= dayAdd(today, -60)),
     weekly: weeklyData(uid, today, rows), today,
     suggestions: suggestionsFor(uid), backlog: listBacklog(uid),
     account: {
@@ -1169,7 +1183,8 @@ async function handle(req, res) {
 
   // ---------- v20 闭环目标：打卡 / 补记 / 周报 / 计划与任务调整 ----------
   const COLORS = new Set(['teal', 'blue', 'amber', 'rose', 'violet', 'slate']);
-  const dueIsoOf = (day) => `${String(day).slice(0, 10)}T10:00:00.000Z`; // 北京时间当天 18:00 截止
+  // UTC 01:00 = 北京 09:00，经 dayOfIso(+8h) 换算后仍落在同一日历日，不产生跨日偏移
+  const dueIsoOf = (day) => `${String(day).slice(0, 10)}T01:00:00.000Z`;
   if (method === 'GET' && p === '/api/weekly') {
     return send(res, 200, weeklyData(uid, url.searchParams.get('week'), checkinRows(uid, dayAdd(cnDay(), -400))));
   }
@@ -1210,11 +1225,16 @@ async function handle(req, res) {
     if (!plan) return send(res, 404, { error: '计划不存在' });
     const b = await readBody(req);
     const date = (v, fallback) => /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(v || '')) ? String(v).slice(0, 16) : fallback;
-    db.prepare('UPDATE plans SET color = ?, priority = ?, start_at = ?, target_date = ?, goal_total = ?, goal_unit = ? WHERE id = ?')
-      .run(COLORS.has(b.color) ? b.color : (plan.color || 'teal'),
+    const newTitle = String(b.title ?? '').trim();
+    db.prepare('UPDATE plans SET title = ?, color = ?, priority = ?, start_at = ?, target_date = ?, goal_total = ?, goal_unit = ? WHERE id = ?')
+      .run(newTitle ? vault.enc(newTitle.slice(0, 120)) : plan.title,
+        COLORS.has(b.color) ? b.color : (plan.color || 'teal'),
         ['high', 'normal', 'low'].includes(b.priority) ? b.priority : plan.priority,
         date(b.startDate, plan.start_at), date(b.targetDate, plan.target_date),
-        Math.max(0, Math.min(9999, Number(b.goalTotal) || 0)), String(b.goalUnit || '').slice(0, 20) || plan.goal_unit, id);
+        // 未提供总量时保留原值：只改名称不应把有终点的目标总量清零
+        (b.goalTotal === undefined || b.goalTotal === null || b.goalTotal === '')
+          ? plan.goal_total : Math.max(0, Math.min(9999, Number(b.goalTotal) || 0)),
+        String(b.goalUnit || '').slice(0, 20) || plan.goal_unit, id);
     scheduleBackup('plan-meta');
     return send(res, 200, { ok: true });
   }
@@ -1228,6 +1248,97 @@ async function handle(req, res) {
     db.prepare('UPDATE tasks SET due_at = ?, adjusted_due_at = ? WHERE id = ?').run(due, due, id);
     scheduleBackup('task-adjust');
     return send(res, 200, getTask(id));
+  }
+  // 编辑任务：名称 / 优先级 / 配色 / 截止日 / 预估时长，均为可选增量更新
+  const taskMetaMatch = p.match(/^\/api\/tasks\/([^/]+)\/meta$/);
+  if (method === 'POST' && taskMetaMatch) {
+    const id = taskMetaMatch[1];
+    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
+    const t = getTask(id);
+    const b = await readBody(req);
+    const title = String(b.title ?? '').trim();
+    const dueDay = /^\d{4}-\d{2}-\d{2}$/.test(String(b.dueDate || '')) ? String(b.dueDate).slice(0, 10) : '';
+    const minutes = Number(b.estimateMinutes);
+    db.prepare(`UPDATE tasks SET title = ?, priority = ?, color = ?, due_at = ?, adjusted_due_at = ?, estimate_minutes = ? WHERE id = ?`)
+      .run(title ? vault.enc(title.slice(0, 200)) : t.title,
+        ['high', 'normal', 'low'].includes(b.priority) ? b.priority : t.priority,
+        COLORS.has(b.color) ? b.color : (t.color || 'teal'),
+        dueDay ? dueIsoOf(dueDay) : (t.due_at || null),
+        dueDay ? dueIsoOf(dueDay) : (t.adjusted_due_at || t.due_at || null),
+        Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : t.estimate_minutes, id);
+    scheduleBackup('task-meta');
+    return send(res, 200, { ok: true });
+  }
+  // 立即完成计划：完成其下全部未完成任务并记正常打卡，写入实际完成日期供提前/拖后比较
+  const planCompleteMatch = p.match(/^\/api\/plans\/([^/]+)\/complete$/);
+  if (method === 'POST' && planCompleteMatch) {
+    const id = planCompleteMatch[1];
+    const plan = db.prepare('SELECT * FROM plans WHERE id = ? AND user_id = ?').get(id, uid);
+    if (!plan) return send(res, 404, { error: '计划不存在' });
+    if (plan.status === 'voided') return send(res, 400, { error: '已作废的计划不能完成' });
+    const ts = nowISO();
+    const pending = db.prepare("SELECT * FROM tasks WHERE plan_id = ? AND status NOT IN ('done','voided')").all(id).map((r) => decRow('tasks', r));
+    for (const t of pending) {
+      db.prepare("UPDATE tasks SET status = 'done', run_active_since = NULL, completed_at = ? WHERE id = ?").run(ts, t.id);
+      db.prepare('INSERT INTO task_checkins (id, user_id, task_id, day, minutes, is_makeup, note, created_at) VALUES (?, ?, ?, ?, ?, 0, NULL, ?)')
+        .run(randomUUID(), uid, t.id, cnDay(), Math.max(1, Number(t.estimate_minutes) || 25), ts);
+      logEvent(t.id, 'completed', null, { source: 'plan-complete' });
+    }
+    db.prepare('UPDATE plans SET completed_at = ? WHERE id = ? AND completed_at IS NULL').run(ts, id);
+    scheduleBackup('plan-complete');
+    return send(res, 200, { ok: true, completed: pending.length });
+  }
+  // 批量删除账号（仅超级账号）：用于清理测试账号，逐个走与单个删除相同的级联规则
+  if (method === 'POST' && p === '/api/admin/users/batch-delete') {
+    if (!isSuper(uid)) return send(res, 403, { error: '只有超级账号可以删除账号' });
+    const b = await readBody(req);
+    const ids = Array.isArray(b.ids) ? b.ids.map(String).slice(0, 50) : [];
+    const deleted = [], skipped = [];
+    for (const targetId of ids) {
+      const target = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(targetId);
+      if (!target || isSuper(targetId) || targetId === uid) { skipped.push(targetId); continue; }
+      deleteAccountCascade(targetId);
+      clearLoginFail(`u:${String(target.username).toLowerCase()}`);
+      deleted.push(target.username);
+    }
+    if (deleted.length) { audit('ADMIN_DELETE_USER', ip, `batch=${deleted.join(',')}`); scheduleBackup('admin-delete-user'); }
+    return send(res, 200, { ok: true, deleted, skipped });
+  }
+
+  // 账号自助删除：验收脚本结束后调用，保证每次系统测试不留下测试账号与其日志
+  if (method === 'POST' && p === '/api/account/delete-self') {
+    if (isSuper(uid)) return send(res, 400, { error: '超级账号不能自助删除' });
+    const b = await readBody(req);
+    const acc = db.prepare('SELECT * FROM accounts WHERE user_id = ?').get(uid);
+    if (!acc) return send(res, 404, { error: '账号不存在' });
+    const pwd = String(b.password || '');
+    if (pwd.length > 128 || !verifyPassword(pwd, acc.password_hash)) return send(res, 403, { error: '密码不正确' });
+    const uname = usernameOf(uid);
+    deleteAccountCascade(uid);
+    clearLoginFail(`u:${uname.toLowerCase()}`);
+    return send(res, 200, { ok: true, username: uname });
+  }
+  // 运维清理：仅服务端密钥可用，严格限定测试账号命名前缀，避免误删真实账号
+  if (method === 'POST' && p === '/api/admin/cleanup-test-accounts') {
+    const b = await readBody(req);
+    const secret = String(env.RESET_PASSWORD || DEFAULT_RESET_PASSWORD);
+    if (!secret || String(b.key || '') !== secret) return send(res, 403, { error: '无权执行清理' });
+    const TEST_RE = /^(?:v1[6-9]b?|v2[0-2](?:ui|p)?|live2[0-2]|cdp)\d+$/i;
+    const rows = db.prepare('SELECT user_id, username FROM accounts').all();
+    const deleted = [];
+    for (const r of rows) {
+      if (!TEST_RE.test(String(r.username)) || isSuper(r.user_id)) continue;
+      deleteAccountCascade(r.user_id);
+      clearLoginFail(`u:${String(r.username).toLowerCase()}`);
+      deleted.push(r.username);
+    }
+    // 只清理由这些测试账号产生的审计日志，不触碰真实账号的记录
+    if (deleted.length) {
+      const delLog = db.prepare('DELETE FROM event_logs WHERE username = ?');
+      for (const name of deleted) delLog.run(name);
+      scheduleBackup('cleanup-test-accounts');
+    }
+    return send(res, 200, { ok: true, deleted });
   }
 
   // ---------- 登录日志 / 操作日志 ----------
@@ -1508,8 +1619,15 @@ async function handle(req, res) {
     const ts = nowISO();
     if (action === 'start') {
       if (t.status !== 'todo') return send(res, 400, { error: 'task already started' });
+      let b = {};
+      try { b = await readBody(req); } catch { /* 无请求体时按默认时长 */ }
+      const minutes = Number(b.estimateMinutes);
+      const setupMinutes = Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : null;
+      const setupDay = /^\d{4}-\d{2}-\d{2}$/.test(String(b.day || '')) ? String(b.day).slice(0, 10) : '';
+      if (setupMinutes) db.prepare('UPDATE tasks SET estimate_minutes = ? WHERE id = ?').run(setupMinutes, id);
+      if (setupDay) { const due = dueIsoOf(setupDay); db.prepare('UPDATE tasks SET due_at = ?, adjusted_due_at = ? WHERE id = ?').run(due, due, id); }
       db.prepare("UPDATE tasks SET status = 'doing', run_started_at = ?, run_active_since = ? WHERE id = ?").run(ts, ts, id);
-      logEvent(id, 'started', null, null);
+      logEvent(id, 'started', null, setupMinutes ? { estimate_minutes: setupMinutes } : null);
       scheduleBackup('task-action');
       return send(res, 200, getTask(id));
     }
@@ -1547,15 +1665,22 @@ async function handle(req, res) {
       logEvent(id, 'completed', null, { focus_sec: focus, paused_sec: paused });
       // 闭环：任务完成自动落一条真实日期的打卡流水（分钟按实际专注向上取整，一天可多条）；
       // 计划内全部任务完成时记下实际完成日期，用于与截止日比较提前 / 拖后。
-      db.prepare('INSERT INTO task_checkins (id, user_id, task_id, day, minutes, is_makeup, note, created_at) VALUES (?, ?, ?, ?, ?, 0, NULL, ?)')
-        .run(randomUUID(), uid, id, cnDay(), Math.max(1, Math.ceil(focus / 60)), ts);
+      let b = {};
+      try { b = await readBody(req); } catch { /* 默认正常完成 */ }
+      const back = dayDiff(cnDay(), String(b.day || cnDay()).slice(0, 10));
+      const makeup = !!b.makeup && /^\d{4}-\d{2}-\d{2}$/.test(String(b.day || '')) && back >= 0 && back <= 6;
+      const checkDay = makeup ? String(b.day).slice(0, 10) : cnDay();
+      const checkMinutes = makeup ? Math.max(1, Math.min(1440, Number(b.minutes) || 1)) : Math.max(1, Math.ceil(focus / 60));
+      db.prepare('INSERT INTO task_checkins (id, user_id, task_id, day, minutes, is_makeup, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(randomUUID(), uid, id, checkDay, checkMinutes, (makeup && back > 0) ? 1 : 0,
+          makeup ? vault.enc('补卡完成') : null, ts);
       const siblings = db.prepare("SELECT status FROM tasks WHERE plan_id = ? AND id != ? AND status != 'voided'").all(t.plan_id, id);
       if (t.plan_id && !String(t.plan_id).startsWith('inbox-') && siblings.every((s) => s.status === 'done')) {
         db.prepare("UPDATE plans SET completed_at = ? WHERE id = ? AND completed_at IS NULL").run(ts, t.plan_id);
       }
       const done = getTask(id);
       scheduleBackup('task-complete');
-      return send(res, 200, { task: done, summary: gentleSummary(done) });
+      return send(res, 200, { task: done, summary: gentleSummary(done), makeup: !!(makeup && back > 0) });
     }
   }
 
@@ -1637,12 +1762,13 @@ async function handle(req, res) {
       catch (err) { return send(res, 500, { error: publicError(err, '分析失败，请稍后重试') }); }
     }
     if (action === 'to-task') {
-      // 直接生成独立任务（挂在隐藏的 inbox 计划下），不再让用户先选择所属计划。
+      // v22「转正任务」：等价于正常新建一个「独立任务」（落在隐藏 inbox 计划下）。
+      // 字段与 /api/tasks 完全一致，保证后续编辑 / 作废 / 立即完成 / 排序 / 提醒能力一致。
       const taskId = randomUUID();
       const title = vault.dec(item.title);
       const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
-      db.prepare('INSERT INTO tasks (id, plan_id, user_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(taskId, ensureInbox(uid), uid, id, item.title, item.title, item.priority, 25, nextOrder);
+      db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(taskId, ensureInbox(uid), uid, null, id, item.title, null, item.priority, 25, null, null, null, nextOrder, 'teal');
       logEvent(taskId, 'created', null, { source: 'backlog', title });
       db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
       scheduleBackup('backlog-to-task');
@@ -1654,13 +1780,27 @@ async function handle(req, res) {
       const payload = JSON.parse(vault.dec(a.payload));
       const planId = randomUUID();
       const type = item.urgency === 'urgent_important' ? 'day' : 'week';
-      db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, source_backlog_id, priority) VALUES (?, ?, ?, ?, ?, ?, ?)')
-        .run(planId, uid, type, item.title, cnDay(), id, item.priority);
+      // v22「转正计划」：等价于正常新建计划（开始日 - 截止日时间段），并补齐闭环目标字段；
+      // 周期取 AI 分析给出的 cycle.days，让进度看板的完成率 / 预计完成日 / D-day 立即可算。
+      const startDay = cnDay();
+      const cycleDays = Math.max(1, Math.min(365, Number(payload?.cycle?.days) || 7));
+      const endDay = dayAdd(startDay, cycleDays);
+      const nextPlanOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM plans WHERE user_id = ?').get(uid).m) + 1;
       const steps = Array.isArray(payload.decomposition) ? payload.decomposition : [];
-      const stmt = db.prepare('INSERT INTO tasks (id, plan_id, user_id, source_backlog_id, title, first_step, priority, estimate_minutes, sort_order) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+      db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, start_at, parent_id, source_backlog_id, priority, sort_order, color, goal_total, goal_unit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(planId, uid, type, item.title, dueIsoOf(endDay), dueIsoOf(startDay), null, id, item.priority, nextPlanOrder, 'teal', steps.length, '步');
+      // 每个拆解步骤生成一个任务，字段与 /api/tasks 一致：必须写 user_id，否则归属判断会漏掉这些任务。
+      const nextTaskOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
+      const stmt = db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
       steps.forEach((s, i) => {
         const step = s.step || `步骤 ${i + 1}`;
-        stmt.run(randomUUID(), planId, uid, id, vault.enc(step), vault.enc(s.step || ''), item.priority, Number(s.minutes) || 25, i);
+        const tid = randomUUID();
+        // 按 cycle 天数把步骤摊到计划周期内，使「今天要处理」「按截止时间」等能力对新任务同样生效
+        const day = dayAdd(startDay, Math.min(cycleDays - 1, Math.floor(i * cycleDays / Math.max(1, steps.length))));
+        const due = dueIsoOf(day);
+        stmt.run(tid, planId, uid, null, id, vault.enc(step), null, item.priority, Number(s.minutes) || 25, due, due, due, nextTaskOrder + i, 'teal');
+        createReminders({ id: tid, due_at: due });
+        logEvent(tid, 'created', null, { source: 'backlog', estimate_minutes: Number(s.minutes) || 25 });
       });
       db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
       scheduleBackup('backlog-promote');
@@ -1708,6 +1848,13 @@ async function handle(req, res) {
 // 写接口路径 -> 中文动作名。纯函数 + 显式规则表，便于单测与核对，不依赖运行时推断。
 const ACTION_RULES = [
   [/^\/api\/plans$/, '新建计划'],
+  [/^\/api\/plans\/[^/]+\/meta$/, '编辑计划'],
+  [/^\/api\/plans\/[^/]+\/complete$/, '完成计划'],
+  [/^\/api\/tasks\/[^/]+\/meta$/, '编辑任务'],
+  [/^\/api\/tasks\/[^/]+\/adjust$/, '调整任务截止日'],
+  [/^\/api\/admin\/users\/batch-delete$/, '批量删除账号'],
+  [/^\/api\/checkins$/, '补记打卡'],
+  [/^\/api\/weekly$/, '保存周报'],
   [/^\/api\/plans\/[^/]+\/void$/, '作废计划'],
   [/^\/api\/plans\/[^/]+\/delete$/, '删除计划'],
   [/^\/api\/(plans|tasks)\/[^/]+\/move$/, '调整排序'],
@@ -1744,7 +1891,7 @@ function describeAction(p) {
   return '其他操作';
 }
 // 这些路径已有手工审计埋点或属于只读/查询，避免重复记录。
-const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/status|admin\/users\/|admin\/reset-requests|restore$)/;
+const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/status|admin\/|account\/delete-self|restore$)/;
 
   // Web 标准 Request -> 原 handle(req, res) 的适配器；统一异常兜底与安全头。
   async function handleRequest(request) {

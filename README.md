@@ -110,6 +110,21 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 - **版本与 CSP**：资源 `?v=21` / `plan-timer-v21`；内联看门狗改后重算双 sha256（CRLF `sha256-492EZL7OgPqXqHhM6FctDlvcGdOvqnQGZZL9QsCxC98=`、LF `sha256-1isAmhA/swRGeD0Qz3SkLF2s9rGXFBOG1RMAJ5/MPlA=`），同步 `public/_headers`、`src/worker/compat.js`、`plan-timer/hardening.js`。
 - **验收**：本地 Chrome CDP 32/32、线上 Chrome CDP 21/21、本地 / 线上 API 各 18/18、`npm run check` 通过；线上 `app.js` / `styles.css` / `sw.js` 与本地 MD5 一致，新 CSP 哈希生效；1280px 与 375px 无横向溢出，无我方代码的 JS 异常或 CSP 违规。
 
+### v22：状态菜单、闭环今日清单与交互可靠性（模块备注）
+
+- **登录页纯净与必填校验**：`showAuth()` 同时隐藏 `#sideNav` 与 `#mobileTabs`，空闲超时跳回登录页时左侧不再残留菜单；登录校验账号 / 密码 / 验证码，注册校验账号 / 昵称 / 密码 / 确认密码 / 验证码，缺项在页面内提示「请填写…」而不发起请求。
+- **操作确认与遮罩**：所有写操作统一先 `uiConfirm()` 居中询问，确认后才执行；`api()` 对全部非 GET 请求自动 `showMask()` / `hideMask()`（并发计数收敛），提交期间不再「看起来像坏了」。确认框文案按动作语义生成，删除类用红色主按钮。
+- **翻页不再报网络错误**：v21 部分 `pagerUI()` 回调误传 `loadUsers` / `loadBackups` / `loadLogs` 等网络加载函数，翻页会重新发请求，网络抖动即报「网络连接失败，请稍后重试」。v22 拆分 `loadX()`（取数）与纯 `renderX()`（渲染），分页回调一律指向纯渲染，翻页只重排内存数据；分页条常显。13 个列表接入：今天要处理、临近、计划、执行台、任务、预备池、规划建议、进度看板、自动备份、用户、重置密码请求、功能改进、日志。
+- **状态菜单分组**：`tabState` + `bindSubTabs()` + `refreshTabCounts()` 统一调度，执行台（未执行 / 已执行）、计划（待完成 / 已完成 / 已作废）、任务（待完成 / 已完成 / 已作废）、预备池（待转正 / 已转正）、功能改进（待解决 / 已解决）、数据安全（导出加密备份 / 导出备份·导入 / 自动备份）各自按状态切换，默认展示待完成视图；计数徽标随 `load()` 刷新。
+- **今天要处理闭环**：整体移到近 7 天完成情况上方（`.today-group`）；只含逾期未处理与今天截止任务，删除「补记」「调整计划」按钮与「红卡：昨日漏打卡已滚入今日」提示；统计条增加「几件临近」（`(截止日 - 今天) <= 2`），点击才展开隐藏的临近面板；逾期项提供「补卡」，填完成日期与用时后走 `/complete` 的 `makeup` 分支，与正常完成同样写打卡流水并带「补」标；「立即完成」改为单次调用 `/complete`，不再先 `start` 再 `complete`；「去执行」在行内展开本次完成量（单位按任务单位）、用时、日期与「开始执行」，确认后跳执行台且倒计时按填写用时计算。
+- **执行台与列表按钮**：执行台只显示正在执行、已暂停 / 延期的任务，未开始任务不再出现，已完成任务进「已执行」菜单；计划 / 任务列表删除上下箭头与「开始」按钮，改为「编辑」「立即完成」，未关联 / 未开始的显示「删除」、已关联 / 已开始的显示「作废」，作废计划时其下任务同步作废并在「已作废」菜单可见；编辑走 `/meta` 接口，立即完成走 `/complete` 接口。
+- **进度看板与排序**：「目标看板」更名「进度看板」，新增 `goalSort`（最新添加 / 按优先级 / 按截止时间）；计划与任务排序「最新时间」改为「按截止时间」并设为默认，`byDueDate()` / `sortByChoice()` 统一排序口径，越接近当前时间越靠前。进度看板的完成率、连续打卡天数、预计完成日、打卡次数、分钟数、提前 / 拖后天数均按 `task_checkins` 真实日期推算，经专项验证（完成 1 步后 `rate=20`、`checkinCount=1`、`streak=1`、`minutes>=1`、给出 `eta`）。
+- **新建任务与预备池转正**：新建任务删除预估时长等时间信息，所有任务都可点「分步完成」再展开输入框；预备池删除「已转正」按钮，改为「转正计划」「转正任务」。`promote` 现在按 AI 分析的 `cycle.days` 生成与正常新建一致的计划时间段（`start_at` / `target_date`）、`sort_order` / `color` / `goal_total` / `goal_unit`，拆解步骤写成字段完整、带 `user_id` 与截止日、落在计划周期内的任务（含提醒与创建日志）；`to-task` 生成字段与正常新建一致的独立任务（落在隐藏 inbox 计划），后续编辑 / 作废 / 完成 / 删除能力一致。
+- **数据安全与用户管理**：数据安全拆为三个 `.sec-pane` 菜单，自动备份列表带分页；用户管理增加勾选列、本页全选与「批量删除账号」（`POST /api/admin/users/batch-delete`，仅超级账号）；新增 `POST /api/account/delete-self`（口令校验后级联自删，供验收脚本收尾）与 `POST /api/admin/cleanup-test-accounts`（服务端密钥 + 严格测试账号命名前缀，清理历史验收账号及其审计日志），避免系统测试留下测试数据。
+- **后端修正**：`dayOfIso()` 对无时区的 `datetime-local` 直接取日期，不再 `+8h` 造成跨日；`dueIsoOf()` 固定为 `T01:00:00.000Z`（北京 09:00）；`/api/plans/:id/meta` 只改名称时保留 `goal_total`；`/api/tasks/:id/start` 支持 `estimateMinutes` / `day`；`/api/tasks/:id/complete` 支持 `makeup` / `day` / `minutes`；`deleteAccountCascade()` 补齐 `task_checkins` / `weekly_reports` 等新表；`ACTION_RULES` 补齐 v22 动作名。
+- **版本与 CSP**：资源 `?v=22` / `plan-timer-v22`；内联启动看门狗双 sha256 为 `sha256-FaPU9WoUXHuc1BTsFExa32ArKYKBwMRerUYans74iq4=`（LF）与 `sha256-YTiD/EWQRvvAY1bfADbNDVYCAxMU3lzajSOVs8d3b4I=`（CRLF），同步 `public/_headers`、`src/worker/compat.js`、`plan-timer/hardening.js`。
+- **验收**：本地 Chrome CDP `zy-cdp-v22.mjs` 54/54、预备池转正与进度看板专项 `zy-v22-promote.mjs` 20/20、本地 API `zy-v22-api.mjs` 21/21、`npm run check` 通过；1280px 与 375px 无横向溢出，无我方代码的 JS 异常或 CSP 违规；所有验收脚本结束均自删测试账号。
+
 ### 账号、权限与协作模块
 
 - **注册 / 登录**：默认登录页；点「注册账号」切到注册页，此时登录按钮消失。注册需账号（2–40 位中文 / 字母 / 数字 / 下划线）、昵称（1–24 位、禁特殊符号）、密码（8–128 位、须含字母和数字、无空格）、确认密码与验证码，前后端双重格式校验，重名返回 409，成功后自动登录。
