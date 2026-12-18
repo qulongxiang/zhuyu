@@ -32,9 +32,13 @@ const fmtTime = (iso) => {
 };
 // 计划时间段用 datetime-local 存储；列表只需要「截止日期」，取日期部分即可（兼容旧数据 YYYY-MM-DD）。
 const dateOnly = (v) => String(v ?? '').slice(0, 10);
+// v23：空值或未知色 = 无配色；色块只在已选配色时出现
+const COLOR_KEYS = new Set(['teal', 'blue', 'amber', 'rose', 'violet', 'slate']);
+const toneClass = (v) => COLOR_KEYS.has(v) ? `tone-${v}` : '';
+const colorDot = (v) => COLOR_KEYS.has(v) ? `<span class="color-dot c-${esc(v)}"></span>` : '';
 const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 
-let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [] };
+let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [], access: null };
 let caps = { requests: false, admin: false, logs: false, resetReq: false };
 let currentTaskId = null;
 let summaryCache = {};
@@ -316,7 +320,7 @@ function pagerUI(key, anchor, rerender, noun = '条') {
 const tabState = { exec: 'active', plans: 'todo', tasks: 'todo', backlog: 'pending', requests: 'open', security: 'export' };
 const TAB_RENDER = {
   exec: () => renderExecTaskList(), plans: () => renderPlans(), tasks: () => renderTaskList(),
-  backlog: () => renderBacklog(), requests: () => renderRequests(), security: () => applySecurityTab()
+  backlog: () => renderBacklog(), requests: () => renderRequests(), security: () => applySecurityTab(true)
 };
 function bindSubTabs() {
   document.querySelectorAll('button[data-subtab]').forEach((b) => {
@@ -332,8 +336,9 @@ function bindSubTabs() {
 function refreshTabCounts(counts) {
   for (const [id, n] of Object.entries(counts)) { const el = $(id); if (el) el.textContent = String(n); }
 }
-function applySecurityTab() {
+function applySecurityTab(withLoad) {
   document.querySelectorAll('.sec-pane').forEach((el) => { el.hidden = el.dataset.sec !== tabState.security; });
+  if (withLoad && tabState.security === 'access' && caps.admin) loadAccess();
 }
 const dateInputOpt = (label) => ({
   title: label, type: 'date', okText: '保存',
@@ -388,7 +393,7 @@ function todayRowHtml(c, i, pg, maxDay, minDay) {
   return `<div class="today-row ${tone} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
       <span class="today-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
       <div class="today-main">
-        <div class="today-title"><span class="color-dot c-${esc(c.color)}"></span>${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? '<span class="pin-tag">已置顶</span>' : ''}</div>
+        <div class="today-title">${colorDot(c.color)}${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? '<span class="pin-tag">已置顶</span>' : ''}</div>
         <div class="today-meta">
           <span>${esc(c.planTitle)}</span><span>截止 ${esc(c.due)}</span><span class="dday">${esc(dday)}</span>
           <span>连续 ${c.streak} 天</span>
@@ -612,8 +617,8 @@ function renderPlans() {
       : `<button data-plan-act="edit" data-id="${esc(p.id)}">编辑</button><button data-plan-act="complete" data-id="${esc(p.id)}">立即完成</button>`
         + (hasTasks ? `<button data-plan-act="void" data-id="${esc(p.id)}">作废</button>` : `<button data-plan-act="delete" data-id="${esc(p.id)}">删除</button>`);
     const finish = p.completed_at ? `<span>实际完成 ${esc(dateOnly(p.completed_at))}</span>` : '';
-    return `<div class="item ${voided ? 'voided' : ''}" data-id="${esc(p.id)}">
-      <div class="item-title"><span class="color-dot c-${esc(p.color || 'teal')}"></span>${priorityTag(p.priority)}<span>${esc(p.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${planGroup(p) === 'done' && !voided ? '<span class="done-tag">已完成</span>' : ''}</div>
+    return `<div class="item ${voided ? 'voided' : ''} ${toneClass(p.color)}" data-id="${esc(p.id)}">
+      <div class="item-title">${colorDot(p.color)}${priorityTag(p.priority)}<span>${esc(p.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${planGroup(p) === 'done' && !voided ? '<span class="done-tag">已完成</span>' : ''}</div>
       <div class="item-meta"><span>${esc(p.start_at ? String(p.start_at).slice(0, 10) : '未设开始日')} → ${esc(due || '未设截止日')}</span><span><b>${done}/${(p.tasks || []).length}</b> 完成</span>${finish}${source ? `<span>${source}</span>` : ''}</div>
       ${itemActions(p.id, 'plans', voided, acts)}
     </div>`;
@@ -669,8 +674,8 @@ function renderExecTaskList() {
   $('execTaskList').innerHTML = pg.items.length ? pg.items.map((t) => {
     const running = t.status === 'doing' && !!t.run_active_since;
     const plan = planOf(t.plan_id);
-    return `<button type="button" class="exec-task ${t.id === currentTaskId ? 'active' : ''} ${running ? 'running' : ''}" data-exec-task="${esc(t.id)}">
-      <span class="color-dot c-${esc(t.color || 'teal')}"></span>
+    return `<button type="button" class="exec-task ${t.id === currentTaskId ? 'active' : ''} ${running ? 'running' : ''} ${toneClass(t.color)}" data-exec-task="${esc(t.id)}">
+      ${colorDot(t.color)}
       <span class="exec-task-title">${esc(t.title)}</span>
       <span class="exec-task-meta">${esc(plan ? plan.title : '独立任务')} · ${esc(statusName[t.status] || t.status)}${t.due_at ? ` · 截止 ${esc(dateOnly(t.due_at))}` : ''}</span>
     </button>`;
@@ -709,8 +714,8 @@ function renderTaskList() {
       : `<button data-task-act="edit" data-id="${esc(t.id)}">编辑</button>`
         + (canFinish ? `<button data-task-act="complete" data-id="${esc(t.id)}">立即完成</button>` : '')
         + (canDelete ? `<button data-task-act="delete" data-id="${esc(t.id)}">删除</button>` : `<button data-task-act="void" data-id="${esc(t.id)}">作废</button>`);
-    return `<div class="item ${voided ? 'voided' : ''} ${t.status === 'done' ? 'done' : ''}" data-id="${esc(t.id)}">
-      <div class="item-title">${priorityTag(t.priority)}<span>${esc(t.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${makeupTag(t.id, mk)}</div>
+    return `<div class="item ${voided ? 'voided' : ''} ${t.status === 'done' ? 'done' : ''} ${toneClass(t.color)}" data-id="${esc(t.id)}">
+      <div class="item-title">${colorDot(t.color)}${priorityTag(t.priority)}<span>${esc(t.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${makeupTag(t.id, mk)}</div>
       <div class="item-meta"><span>${statusName[t.status] || t.status}</span><span>${planInfo}</span><span>预估 <b>${t.estimate_minutes}</b> 分钟</span>${t.due_at ? `<span>截止 ${esc(dateOnly(t.due_at))}</span>` : ''}${t.status === 'done' ? `<span>专注 ${fmtDur(t.actual_focus_sec || 0)}</span>` : ''}${source ? `<span>${source}</span>` : ''}</div>
       ${steps.length ? `<div class="item-meta"><span>步骤：${steps.map((s) => esc(s.content)).join(' → ')}</span></div>` : t.first_step ? `<div class="item-meta"><span>第一步：${esc(t.first_step)}</span></div>` : ''}
       ${itemActions(t.id, 'tasks', voided, acts)}
@@ -1090,7 +1095,7 @@ function renderGoalBoard() {
       : g.finishDelta < 0 ? `<span class="goal-finish late">拖后 ${-g.finishDelta} 天完成</span>`
         : '<span class="goal-finish ontime">按截止日完成</span>';
     const total = g.goalTotal ? `${g.done}/${g.goalTotal} ${esc(g.goalUnit || '')}` : `${g.done}/${g.total}`;
-    return `<div class="goal-card c-${esc(g.color)}" data-goal="${esc(g.planId)}">
+    return `<div class="goal-card c-${esc(g.color || 'none')}" data-goal="${esc(g.planId)}">
       <div class="goal-top"><span class="goal-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
         <div class="goal-name"><b>${esc(g.title)}</b>${priorityTag(g.priority)}</div>
       </div>
@@ -1387,7 +1392,7 @@ function enterPlanEdit(id) {
   editingPlanId = id;
   $('planTitle').value = p.title || '';
   $('planPriority').value = p.priority || 'normal';
-  $('planColor').value = p.color || 'teal';
+  setColorValue('plan', p.color);
   $('planStart').value = dateOnly(p.start_at) || '';
   $('planEnd').value = dateOnly(p.target_date) || '';
   $('planGoalTotal').value = p.goal_total || '';
@@ -1411,7 +1416,7 @@ function enterTaskEdit(id) {
   $('taskPlan').value = t.plan_id && !String(t.plan_id).startsWith('inbox-') ? t.plan_id : '';
   $('taskTitle').value = t.title || '';
   $('taskPriority').value = t.priority || 'normal';
-  $('taskColor').value = t.color || 'teal';
+  setColorValue('task', t.color);
   $('taskDue').value = dateOnly(t.due_at) || localDay();
   $('taskForm').hidden = false;
   $('taskForm').querySelector('button[type=submit]').textContent = '保存修改';
@@ -1704,6 +1709,8 @@ async function enterApp() {
   if (caps.logs) $('logAll').checked = true;
   renderHeaderNav();
   bindSubTabs();
+  bindColorPickers();
+  bindAccessActions();
   applySecurityTab();
   applyMenu('desk');
   try { const s = await api('/api/status'); $('securityStatus').textContent = s.locked ? '已锁定' : s.hasPassword ? '已加密' : '未加密'; } catch { $('securityStatus').textContent = '状态未知'; }
@@ -1747,4 +1754,61 @@ if ('serviceWorker' in navigator) {
     location.reload();
   });
   window.addEventListener('load', () => { navigator.serviceWorker.register('/sw.js').then((reg) => reg.update()).catch(() => {}); });
+}
+
+
+// ---------- v23：可见配色选择（空值 = 无配色） ----------
+function setColorValue(kind, value) {
+  const v = COLOR_KEYS.has(value) ? value : '';
+  const input = $(kind + 'Color');
+  if (input) input.value = v;
+  document.querySelectorAll('#' + kind + 'ColorPicker .swatch')
+    .forEach((b) => b.classList.toggle('active', b.dataset.color === v));
+}
+function bindColorPickers() {
+  for (const kind of ['plan', 'task']) {
+    const box = $(kind + 'ColorPicker');
+    if (!box) continue;
+    box.querySelectorAll('.swatch').forEach((b) => { b.onclick = () => setColorValue(kind, b.dataset.color); });
+    setColorValue(kind, '');
+  }
+}
+
+// ---------- v23：访问权限（IP 白名单 / 黑名单） ----------
+async function loadAccess() {
+  try { state.access = await api('/api/access'); renderAccess(); }
+  catch (e) { const c = $('accessStateChip'); if (c) c.textContent = '读取失败'; uiAlert(e.message); }
+}
+function renderAccess() {
+  const a = state.access || { whitelist: [], blacklist: [], currentIp: '', enabled: false };
+  $('accessCurrentIp').textContent = a.currentIp || '—';
+  $('accessStateChip').textContent = a.enabled ? '白名单限制已启用' : '未限制（白名单为空）';
+  const draw = (id, list, kind, countId) => {
+    $(countId).textContent = list.length + ' 条';
+    $(id).innerHTML = list.length
+      ? list.map((r) => `<div class="access-item"><code>${esc(r.ip)}</code><span class="muted">${esc(r.note || '')}</span><button type="button" data-access-del="${esc(r.ip)}" data-access-kind="${kind}">移除</button></div>`).join('')
+      : '<div class="muted">暂无记录</div>';
+    $(id).querySelectorAll('button[data-access-del]').forEach((b) => {
+      b.onclick = async () => {
+        if (!await uiConfirm('确定从' + (kind === 'whitelist' ? '白名单' : '黑名单') + '移除 ' + b.dataset.accessDel + '？', { title: '移除访问规则', danger: true })) return;
+        try { await api('/api/access/remove', 'POST', { kind: b.dataset.accessKind, ip: b.dataset.accessDel }); await loadAccess(); }
+        catch (e) { uiAlert(e.message); }
+      };
+    });
+  };
+  draw('allowList', a.whitelist || [], 'whitelist', 'allowCount');
+  draw('denyList', a.blacklist || [], 'blacklist', 'denyCount');
+}
+function bindAccessActions() {
+  const tab = $('accessTabBtn');
+  if (tab) tab.hidden = !caps.admin;
+  const add = async (kind, ip) => {
+    if (!ip) { uiAlert('请填写 IP 地址'); return; }
+    if (!await uiConfirm('确定把 ' + ip + ' 加入' + (kind === 'whitelist' ? '白名单' : '黑名单') + '？', { title: '添加访问规则', danger: kind === 'whitelist' })) return;
+    try { await api('/api/access/add', 'POST', { kind, ip }); await loadAccess(); }
+    catch (e) { uiAlert(e.message); }
+  };
+  $('allowAdd').onclick = () => add('whitelist', $('allowIp').value.trim());
+  $('denyAdd').onclick = () => add('blacklist', $('denyIp').value.trim());
+  $('accessAddCurrent').onclick = () => add('whitelist', String(state.access?.currentIp || '').trim());
 }

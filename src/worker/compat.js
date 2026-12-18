@@ -50,7 +50,7 @@ export const DB_TABLES = [
 	'kv', 'accounts', 'users', 'sessions', 'user_profiles', 'feature_requests',
 	'backlog_items', 'ai_analyses', 'plans', 'tasks', 'task_steps',
 	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs', 'password_reset_requests',
-	'task_checkins', 'weekly_reports'
+	'task_checkins', 'weekly_reports', 'access_rules'
 ];
 
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
@@ -395,6 +395,12 @@ CREATE TABLE IF NOT EXISTS weekly_reports (
   keep_text TEXT, problem_text TEXT, try_text TEXT, next_text TEXT,
   updated_at TEXT, PRIMARY KEY (user_id, week_start)
 );
+-- v23 访问权限：全局 IP 白名单 / 黑名单规则（不按账号隔离，随 D1 双向回补）。
+CREATE TABLE IF NOT EXISTS access_rules (
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, ip TEXT NOT NULL, note TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_access_rules_unique ON access_rules(kind, ip);
 CREATE INDEX IF NOT EXISTS idx_tasks_scheduled ON tasks(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_reminders_trigger ON reminders(trigger_at, status);
 CREATE INDEX IF NOT EXISTS idx_logs_task ON logs(task_id, occurred_at);

@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=22" />
+  <link rel="stylesheet" href="/styles.css?v=23" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -59,7 +59,7 @@
         // 首次失败先自动重试一次，避免移动网络抖动直接把正常启动判成失败
         setTimeout(function () {
           if (!alive()) return;
-          var base = url.split('?')[0] + '?v=22&retry=1';
+          var base = url.split('?')[0] + '?v=23&retry=1';
           var el;
           if (t.tagName === 'SCRIPT') { el = document.createElement('script'); el.src = base; }
           else { el = document.createElement('link'); el.rel = 'stylesheet'; el.href = base; }
@@ -172,16 +172,6 @@
         <span id="overviewDate" class="overview-date"></span>
       </div>
       <div class="today-group">
-      <div class="today-block">
-        <div class="today-head">
-          <span id="todayCount" class="today-count">0 件待处理</span>
-          <button type="button" id="soonToggle" class="soon-toggle" hidden aria-expanded="false">0 件临近</button>
-          <span id="dueCountdown" class="due-chip">暂无临近截止</span>
-        </div>
-        <div id="todayCardsNote" class="today-note" hidden></div>
-        <div id="soonPanel" class="soon-panel" hidden><div class="soon-head">临近任务 · 截止日距今 2 天内</div><div id="soonList" class="today-list"></div></div>
-        <div id="todayList" class="today-list"></div>
-      </div>
       <div class="focus-bar">
         <div class="focus-rate"><b id="focusRateBig">0%</b><span>今日完成率</span></div>
         <div class="focus-copy"><strong id="focusHeadline">先从最小的一步开始</strong><span id="focusSub">把今天要做的事排好顺序，剩下的交给节奏。</span></div>
@@ -193,7 +183,17 @@
         <div class="stat"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.6 2.6L16 9"/></svg></span><div><b id="statDone">0</b><span>已完成</span></div></div>
         <div class="stat stat-accent"><span class="stat-ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19V5M4 19h16"/><path d="m8 15 4-5 3 3 4-6"/></svg></span><div><b id="statRate">0%</b><span>今日完成率</span></div></div>
       </div>
-      </div><!-- /today-group：今天要处理整体位于近 7 天完成情况之上 -->
+      <div class="today-block">
+        <div class="today-head">
+          <span id="todayCount" class="today-count">0 件待处理</span>
+          <button type="button" id="soonToggle" class="soon-toggle" hidden aria-expanded="false">0 件临近</button>
+          <span id="dueCountdown" class="due-chip">暂无临近截止</span>
+        </div>
+        <div id="todayCardsNote" class="today-note" hidden></div>
+        <div id="soonPanel" class="soon-panel" hidden><div class="soon-head">临近任务 · 截止日距今 2 天内</div><div id="soonList" class="today-list"></div></div>
+        <div id="todayList" class="today-list"></div>
+      </div>
+      </div><!-- /today-group：今天要处理列表紧邻「近 7 天完成情况」字样上方 -->
       <div class="week-block">
         <div class="week-head"><span class="eyebrow">近 7 天完成情况</span><span id="weekStreak" class="week-streak">连续 0 天</span></div>
         <div id="weekStrip" class="week-strip"></div>
@@ -252,7 +252,15 @@
         <div class="form-grid">
           <label class="field field-full"><span>计划名称</span><input id="planTitle" placeholder="例如：学完 20 节课程" required /></label>
           <label class="field"><span>优先级</span><select id="planPriority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
-          <label class="field"><span>配色</span><select id="planColor"><option value="teal">青碧</option><option value="blue">湖蓝</option><option value="amber">暖橙</option><option value="rose">绛红</option><option value="violet">紫藤</option><option value="slate">石板</option></select></label>
+          <div class="field"><span>配色（可选，默认无配色）</span><div class="color-picker" id="planColorPicker" role="group" aria-label="计划配色">
+            <button type="button" class="swatch swatch-none active" data-color="" title="无配色">无</button>
+            <button type="button" class="swatch c-teal" data-color="teal" title="青碧"><i></i></button>
+            <button type="button" class="swatch c-blue" data-color="blue" title="湖蓝"><i></i></button>
+            <button type="button" class="swatch c-amber" data-color="amber" title="暖橙"><i></i></button>
+            <button type="button" class="swatch c-rose" data-color="rose" title="绛红"><i></i></button>
+            <button type="button" class="swatch c-violet" data-color="violet" title="紫藤"><i></i></button>
+            <button type="button" class="swatch c-slate" data-color="slate" title="石板"><i></i></button>
+          </div><input type="hidden" id="planColor" value="" /></div>
           <div class="field field-full">
             <span>开始日 - 截止日</span>
             <div class="range-row">
@@ -262,7 +270,7 @@
             </div>
           </div>
           <label class="field"><span>总量（可选）</span><input id="planGoalTotal" type="number" min="1" max="9999" placeholder="例如：20" /></label>
-          <label class="field"><span>单位（可选）</span><input id="planGoalUnit" placeholder="节 / 章 / 次" /></label>
+          <label class="field"><span>单位（可选）</span><select id="planGoalUnit"><option value="">不设置</option><option value="个">个</option><option value="页">页</option><option value="节">节</option><option value="小时">小时</option><option value="章">章</option><option value="题">题</option><option value="篇">篇</option></select></label>
         </div>
         <div class="form-actions"><button type="submit" class="primary">保存计划</button><button type="button" class="ghost" data-close-form="planForm">取消</button></div>
       </form>
@@ -287,7 +295,15 @@
           <label class="field field-full"><span>所属计划</span><select id="taskPlan"></select></label>
           <label class="field field-full"><span>任务名称</span><input id="taskTitle" placeholder="这一节 / 这一步要完成什么" required /></label>
           <label class="field"><span>优先级</span><select id="taskPriority"><option value="normal">普通</option><option value="high">高</option><option value="low">低</option></select></label>
-          <label class="field"><span>配色</span><select id="taskColor"><option value="teal">青碧</option><option value="blue">湖蓝</option><option value="amber">暖橙</option><option value="rose">绛红</option><option value="violet">紫藤</option><option value="slate">石板</option></select></label>
+          <div class="field"><span>配色（可选，默认无配色）</span><div class="color-picker" id="taskColorPicker" role="group" aria-label="任务配色">
+            <button type="button" class="swatch swatch-none active" data-color="" title="无配色">无</button>
+            <button type="button" class="swatch c-teal" data-color="teal" title="青碧"><i></i></button>
+            <button type="button" class="swatch c-blue" data-color="blue" title="湖蓝"><i></i></button>
+            <button type="button" class="swatch c-amber" data-color="amber" title="暖橙"><i></i></button>
+            <button type="button" class="swatch c-rose" data-color="rose" title="绛红"><i></i></button>
+            <button type="button" class="swatch c-violet" data-color="violet" title="紫藤"><i></i></button>
+            <button type="button" class="swatch c-slate" data-color="slate" title="石板"><i></i></button>
+          </div><input type="hidden" id="taskColor" value="" /></div>
           <label class="field field-full"><span>截止日</span><input id="taskDue" type="date" /></label>
           <div class="field field-full" id="stepsField">
             <button type="button" id="toggleSteps" class="btn-ghost small" aria-expanded="false">分步完成</button>
@@ -460,16 +476,34 @@
         <button type="button" data-subtab="security" data-val="export" class="active">导出加密备份</button>
         <button type="button" data-subtab="security" data-val="import">导出备份 / 导入</button>
         <button type="button" data-subtab="security" data-val="auto">自动备份</button>
+        <button type="button" data-subtab="security" data-val="access" id="accessTabBtn">访问权限</button>
       </div>
       <div class="security-panes">
         <div class="sec-box sec-pane" data-sec="export"><h3>导出加密备份</h3><p class="muted left">只导出当前账号的数据为一个加密文件。</p><input id="exportPwd" type="password" placeholder="备份密码（至少 6 位）" /><div class="actions"><button id="exportBtn">导出备份</button></div></div>
         <div class="sec-box sec-pane" data-sec="import" hidden><h3>导入备份</h3><p class="muted left">合并保留现有数据；替换会清空当前账号后导入。</p><input id="importFile" type="file" accept=".json,application/json" /><input id="importPwd" type="password" placeholder="备份密码" /><select id="importMode"><option value="merge">合并</option><option value="replace">替换（清空）</option></select><div class="actions"><button id="importBtn">导入</button></div></div>
         <div class="sec-box sec-pane" data-sec="auto" hidden><h3>自动备份 <button id="backupNow" class="btn-ghost small">立即备份</button></h3><p class="muted left">每次改动后自动生成快照，保留最近 10 份。</p><div id="backupList" class="list"></div></div>
+        <div class="sec-box sec-pane sec-pane-wide" data-sec="access" hidden>
+          <h3>访问权限 <span id="accessStateChip" class="status-chip">检查中…</span></h3>
+          <p class="muted left">白名单为空时不限制 IP；添加白名单后，仅白名单内 IP 可访问本系统。黑名单内 IP 一律拒绝，且优先于白名单。支持精确 IP、CIDR（如 113.133.208.0/24）与通配（如 10.0.34.*）。本机回环地址始终放行。</p>
+          <div class="access-current">当前访问 IP：<b id="accessCurrentIp">—</b><button type="button" id="accessAddCurrent" class="btn-ghost small">将当前 IP 加入白名单</button></div>
+          <div class="access-grid">
+            <div class="access-col">
+              <h4>IP 白名单 <span id="allowCount" class="muted">0 条</span></h4>
+              <div class="access-add"><input id="allowIp" placeholder="IP / CIDR / 通配" /><button type="button" id="allowAdd" class="primary small">添加白名单</button></div>
+              <div id="allowList" class="list"></div>
+            </div>
+            <div class="access-col">
+              <h4>IP 黑名单 <span id="denyCount" class="muted">0 条</span></h4>
+              <div class="access-add"><input id="denyIp" placeholder="IP / CIDR / 通配" /><button type="button" id="denyAdd" class="primary small">添加黑名单</button></div>
+              <div id="denyList" class="list"></div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
   </main>
 
-  <script src="/app.js?v=22"></script>
+  <script src="/app.js?v=23"></script>
 </body>
 </html>

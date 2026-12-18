@@ -362,7 +362,7 @@ function accountById(id) {
 }
 // ---------- 账号扩展属性与权限 ----------
 const OWNER_USERNAME = 'zhuzhuxia';          // 超级账号：唯一可标记建议「已解决」，天然拥有管理员权限
-const DEFAULT_RESET_PASSWORD = 'jht890908';  // 维护模块重置后的默认密码
+// 重置口令只从部署配置 vars.RESET_PASSWORD 读取，代码内不保留任何默认口令
 const profileOf = (uid) => db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(uid) || {};
 function ensureProfile(uid, username) {
   db.prepare('INSERT OR IGNORE INTO user_profiles (user_id, nickname, role) VALUES (?, ?, ?)')
@@ -376,6 +376,87 @@ function usernameOf(uid) {
 }
 const isSuper = (uid) => !!uid && usernameOf(uid).toLowerCase() === OWNER_USERNAME;
 const isAdmin = (uid) => !!uid && (isSuper(uid) || profileOf(uid).role === 'admin');
+
+// ---------- v23：IP 访问权限（白名单 / 黑名单） ----------
+// 规则存 access_rules 表，纳入 D1 双向回补；所有读取都容错，避免 DDL 尚未就绪时 500。
+const DEFAULT_ALLOW = ['113.133.208.56', '113.133.208.0/24']; // 系统预置白名单（当前网络出口 IP 与所属网段），可在界面增删
+const ipv4ToInt = (ip) => {
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (!m) return null;
+  const n = m.slice(1).map(Number);
+  if (n.some((x) => x > 255)) return null;
+  return ((n[0] << 24) >>> 0) + (n[1] << 16) + (n[2] << 8) + n[3];
+};
+function normalizeRuleIp(raw) {
+  const v = String(raw || '').trim().toLowerCase();
+  if (!v || v.length > 64) return '';
+  if (v === '*') return '*';
+  if (v.includes('*')) {
+    const seg = v.split('.');
+    if (seg.length !== 4 || !seg.every((x) => x === '*' || /^\d{1,3}$/.test(x))) return '';
+    if (seg.some((x) => x !== '*' && Number(x) > 255)) return '';
+    // 通配只允许从右往左连续，避免出现 10.*.1.2 这类歧义规则
+    for (let i = 1; i < 4; i++) if (seg[i - 1] === '*' && seg[i] !== '*') return '';
+    return seg.join('.');
+  }
+  const cidr = /^(\d{1,3}(?:\.\d{1,3}){3})\/(\d{1,2})$/.exec(v);
+  if (cidr) {
+    if (ipv4ToInt(cidr[1]) === null) return '';
+    const bits = Number(cidr[2]);
+    if (bits < 0 || bits > 32) return '';
+    return `${cidr[1]}/${bits}`;
+  }
+  if (ipv4ToInt(v) !== null) return v;
+  if (/^[0-9a-f:]+$/.test(v) && v.includes(':') && v.length <= 45) return v; // IPv6 简化校验
+  return '';
+}
+function ipMatchesRule(ip, rule) {
+  if (!rule || !ip) return false;
+  if (rule === '*' || ip === rule) return true;
+  if (rule.includes('*')) {
+    const seg = rule.split('.'), cur = ip.split('.');
+    if (seg.length !== 4 || cur.length !== 4) return false;
+    return seg.every((s, i) => s === '*' || s === cur[i]);
+  }
+  const cidr = /^(.+)\/(\d+)$/.exec(rule);
+  if (cidr) {
+    const a = ipv4ToInt(ip), b = ipv4ToInt(cidr[1]);
+    if (a === null || b === null) return false;
+    const bits = Number(cidr[2]);
+    const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+    return (a & mask) === (b & mask);
+  }
+  return false;
+}
+function accessRulesOf(kind) {
+  try { return db.prepare('SELECT ip, note, created_at FROM access_rules WHERE kind = ? ORDER BY created_at, ip').all(kind); }
+  catch { return []; }
+}
+function seedDefaultWhitelist() {
+  try {
+    const hasKv = !!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = 'kv'").get();
+    if (hasKv && db.prepare("SELECT v FROM kv WHERE k = 'access_default_loaded'").get()) return;
+    const raw = String(env.DEFAULT_IP_WHITELIST || DEFAULT_ALLOW.join(','));
+    for (const part of raw.split(',')) {
+      const ip = normalizeRuleIp(part);
+      if (ip) db.prepare('INSERT OR IGNORE INTO access_rules (id, kind, ip, note) VALUES (?, ?, ?, ?)')
+        .run(randomUUID(), 'whitelist', ip, '系统默认放行');
+    }
+    if (hasKv) db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('access_default_loaded', '1')").run();
+  } catch (e) { console.error('[默认白名单初始化]', String(e)); }
+}
+function ipAccessDecision(ip) {
+  // 紧急恢复开关：Cloudflare 后台设置 IP_ACCESS_OFF=1 可临时关闭门禁，避免误配白名单把自己锁在外面
+  if (String(env.IP_ACCESS_OFF || '') === '1') return { ok: true, reason: 'disabled' };
+  const clean = normalizeIp(ip);
+  if (!clean || isLoopback(clean) || clean.startsWith('127.')) return { ok: true, reason: 'loopback' };
+  const black = accessRulesOf('blacklist');
+  if (black.some((r) => ipMatchesRule(clean, r.ip))) return { ok: false, reason: 'blacklist' };
+  const white = accessRulesOf('whitelist');
+  if (!white.length) return { ok: true, reason: 'no-whitelist' };
+  return white.some((r) => ipMatchesRule(clean, r.ip))
+    ? { ok: true, reason: 'whitelist' } : { ok: false, reason: 'not-in-whitelist' };
+}
 function touchLogin(uid) {
   ensureProfile(uid, usernameOf(uid));
   db.prepare('UPDATE user_profiles SET last_login_at = ? WHERE user_id = ?').run(nowISO(), uid);
@@ -988,6 +1069,12 @@ async function handle(req, res) {
     audit('BAD_HOST', ip, `host=${String(req.headers.host || '').slice(0, 80)}`);
     return send(res, 403, { error: '不允许的访问地址' });
   }
+  // 1.5) IP 访问权限：黑名单优先；白名单为空表示不限制；命中白名单才放行
+  const access = ipAccessDecision(ip);
+  if (!access.ok) {
+    audit('IP_BLOCKED', ip, `reason=${access.reason}`);
+    return send(res, 403, { error: '当前 IP 不允许访问此系统，请联系管理员加入白名单' });
+  }
   // 2) 同源校验：配合 SameSite=Strict 阻断 CSRF
   if (method !== 'GET' && method !== 'HEAD' && !hostGate.originOk(req.headers.origin, req.headers.host)) {
     audit('BAD_ORIGIN', ip);
@@ -1183,6 +1270,10 @@ async function handle(req, res) {
 
   // ---------- v20 闭环目标：打卡 / 补记 / 周报 / 计划与任务调整 ----------
   const COLORS = new Set(['teal', 'blue', 'amber', 'rose', 'violet', 'slate']);
+  // v23：空字符串表示「无配色」；计划单位只能从固定下拉选项中选，杜绝任意文本
+  const GOAL_UNITS = new Set(['个', '页', '节', '小时', '章', '题', '篇']);
+  const colorOf = (v, fallback = '') => (v === '' || v === null ? '' : COLORS.has(v) ? v : fallback);
+  const unitOf = (v, fallback = null) => (v === '' || v === null ? '' : GOAL_UNITS.has(String(v)) ? String(v) : fallback);
   // UTC 01:00 = 北京 09:00，经 dayOfIso(+8h) 换算后仍落在同一日历日，不产生跨日偏移
   const dueIsoOf = (day) => `${String(day).slice(0, 10)}T01:00:00.000Z`;
   if (method === 'GET' && p === '/api/weekly') {
@@ -1228,13 +1319,13 @@ async function handle(req, res) {
     const newTitle = String(b.title ?? '').trim();
     db.prepare('UPDATE plans SET title = ?, color = ?, priority = ?, start_at = ?, target_date = ?, goal_total = ?, goal_unit = ? WHERE id = ?')
       .run(newTitle ? vault.enc(newTitle.slice(0, 120)) : plan.title,
-        COLORS.has(b.color) ? b.color : (plan.color || 'teal'),
+        b.color === undefined ? (plan.color || '') : colorOf(b.color, plan.color || ''),
         ['high', 'normal', 'low'].includes(b.priority) ? b.priority : plan.priority,
         date(b.startDate, plan.start_at), date(b.targetDate, plan.target_date),
         // 未提供总量时保留原值：只改名称不应把有终点的目标总量清零
         (b.goalTotal === undefined || b.goalTotal === null || b.goalTotal === '')
           ? plan.goal_total : Math.max(0, Math.min(9999, Number(b.goalTotal) || 0)),
-        String(b.goalUnit || '').slice(0, 20) || plan.goal_unit, id);
+        b.goalUnit === undefined ? (plan.goal_unit || '') : (unitOf(b.goalUnit, plan.goal_unit || '') || null), id);
     scheduleBackup('plan-meta');
     return send(res, 200, { ok: true });
   }
@@ -1262,7 +1353,7 @@ async function handle(req, res) {
     db.prepare(`UPDATE tasks SET title = ?, priority = ?, color = ?, due_at = ?, adjusted_due_at = ?, estimate_minutes = ? WHERE id = ?`)
       .run(title ? vault.enc(title.slice(0, 200)) : t.title,
         ['high', 'normal', 'low'].includes(b.priority) ? b.priority : t.priority,
-        COLORS.has(b.color) ? b.color : (t.color || 'teal'),
+        b.color === undefined ? (t.color || '') : colorOf(b.color, t.color || ''),
         dueDay ? dueIsoOf(dueDay) : (t.due_at || null),
         dueDay ? dueIsoOf(dueDay) : (t.adjusted_due_at || t.due_at || null),
         Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : t.estimate_minutes, id);
@@ -1321,7 +1412,7 @@ async function handle(req, res) {
   // 运维清理：仅服务端密钥可用，严格限定测试账号命名前缀，避免误删真实账号
   if (method === 'POST' && p === '/api/admin/cleanup-test-accounts') {
     const b = await readBody(req);
-    const secret = String(env.RESET_PASSWORD || DEFAULT_RESET_PASSWORD);
+    const secret = String(env.RESET_PASSWORD || '');
     if (!secret || String(b.key || '') !== secret) return send(res, 403, { error: '无权执行清理' });
     const TEST_RE = /^(?:v1[6-9]b?|v2[0-2](?:ui|p)?|live2[0-2]|cdp)\d+$/i;
     const rows = db.prepare('SELECT user_id, username FROM accounts').all();
@@ -1339,6 +1430,40 @@ async function handle(req, res) {
       scheduleBackup('cleanup-test-accounts');
     }
     return send(res, 200, { ok: true, deleted });
+  }
+
+  // ---------- v23 访问权限：IP 白名单 / 黑名单，仅管理员可写 ----------
+  if (method === 'GET' && p === '/api/access') {
+    const map = (rows) => rows.map((r) => ({ ip: r.ip, note: r.note || '', createdAt: r.created_at }));
+    const whitelist = map(accessRulesOf('whitelist'));
+    const blacklist = map(accessRulesOf('blacklist'));
+    return send(res, 200, { enabled: whitelist.length > 0, whitelist, blacklist, currentIp: ip });
+  }
+  if (method === 'POST' && p === '/api/access/add') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const b = await readBody(req);
+    const kind = b.kind === 'blacklist' ? 'blacklist' : 'whitelist';
+    const rule = normalizeRuleIp(b.ip);
+    if (!rule) return send(res, 400, { error: 'IP 格式不正确，支持精确 IP、CIDR 或通配（如 10.0.34.*）' });
+    if (accessRulesOf(kind).some((r) => r.ip === rule)) return send(res, 409, { error: '这条规则已存在' });
+    if (kind === 'blacklist' && ipMatchesRule(normalizeIp(ip), rule)) {
+      return send(res, 400, { error: '不能把当前访问 IP 加入黑名单' });
+    }
+    db.prepare('INSERT INTO access_rules (id, kind, ip, note, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(randomUUID(), kind, rule, String(b.note || '').slice(0, 60) || null, nowISO());
+    audit('ACCESS_ADD', ip, `kind=${kind} rule=${rule}`);
+    scheduleBackup('access-add');
+    return send(res, 201, { ok: true, ip: rule });
+  }
+  if (method === 'POST' && p === '/api/access/remove') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const b = await readBody(req);
+    const kind = b.kind === 'blacklist' ? 'blacklist' : 'whitelist';
+    const rule = String(b.ip || '').trim().toLowerCase();
+    db.prepare('DELETE FROM access_rules WHERE kind = ? AND ip = ?').run(kind, rule);
+    audit('ACCESS_REMOVE', ip, `kind=${kind} rule=${rule}`);
+    scheduleBackup('access-remove');
+    return send(res, 200, { ok: true });
   }
 
   // ---------- 登录日志 / 操作日志 ----------
@@ -1387,7 +1512,7 @@ async function handle(req, res) {
       audit('ADMIN_ROLE', ip, `target=${target.username} role=${role}`);
       return send(res, 200, { ok: true, role });
     }
-    const def = String(env.RESET_PASSWORD || DEFAULT_RESET_PASSWORD);
+    const def = String(env.RESET_PASSWORD || '');
     if (def.length < 8) return send(res, 500, { error: '未配置默认重置密码' });
     db.prepare('UPDATE accounts SET password_hash = ? WHERE user_id = ?').run(hashPassword(def), targetId);
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(targetId);
@@ -1513,7 +1638,7 @@ async function handle(req, res) {
     const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM plans WHERE user_id = ?').get(uid).m) + 1;
     db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, start_at, parent_id, source_backlog_id, priority, sort_order, color, goal_total, goal_unit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, uid, b.type || 'day', vault.enc(b.title || '未命名计划'), endAt || cnDay(), startAt || null, b.parentId || null, b.sourceBacklogId || null, priorityOf(b.priority), nextOrder,
-        COLORS.has(b.color) ? b.color : 'teal', Math.max(0, Math.min(9999, Number(b.goalTotal) || 0)), String(b.goalUnit || '').slice(0, 20) || null);
+        colorOf(b.color, ''), Math.max(0, Math.min(9999, Number(b.goalTotal) || 0)), unitOf(b.goalUnit, null) || null);
     scheduleBackup('plan');
     return send(res, 201, { id });
   }
@@ -1554,7 +1679,7 @@ async function handle(req, res) {
     const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
     db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
       .run(id, storedPlanId, uid, b.parentTaskId || null, b.sourceBacklogId || null, vault.enc(b.title || '未命名任务'), firstStep ? vault.enc(firstStep) : null, priorityOf(b.priority), estimate, scheduled, due, due, nextOrder,
-        COLORS.has(b.color) ? b.color : 'teal');
+        colorOf(b.color, ''));
     if (steps.length) {
       const st = db.prepare('INSERT INTO task_steps (id, task_id, step_no, content) VALUES (?, ?, ?, ?)');
       steps.forEach((s, i) => st.run(randomUUID(), id, i + 1, vault.enc(s)));
@@ -1768,7 +1893,7 @@ async function handle(req, res) {
       const title = vault.dec(item.title);
       const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
       db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(taskId, ensureInbox(uid), uid, null, id, item.title, null, item.priority, 25, null, null, null, nextOrder, 'teal');
+        .run(taskId, ensureInbox(uid), uid, null, id, item.title, null, item.priority, 25, null, null, null, nextOrder, '');
       logEvent(taskId, 'created', null, { source: 'backlog', title });
       db.prepare("UPDATE backlog_items SET status = 'promoted' WHERE id = ?").run(id);
       scheduleBackup('backlog-to-task');
@@ -1788,7 +1913,7 @@ async function handle(req, res) {
       const nextPlanOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM plans WHERE user_id = ?').get(uid).m) + 1;
       const steps = Array.isArray(payload.decomposition) ? payload.decomposition : [];
       db.prepare('INSERT INTO plans (id, user_id, type, title, target_date, start_at, parent_id, source_backlog_id, priority, sort_order, color, goal_total, goal_unit) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-        .run(planId, uid, type, item.title, dueIsoOf(endDay), dueIsoOf(startDay), null, id, item.priority, nextPlanOrder, 'teal', steps.length, '步');
+        .run(planId, uid, type, item.title, dueIsoOf(endDay), dueIsoOf(startDay), null, id, item.priority, nextPlanOrder, '', steps.length, '个');
       // 每个拆解步骤生成一个任务，字段与 /api/tasks 一致：必须写 user_id，否则归属判断会漏掉这些任务。
       const nextTaskOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
       const stmt = db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
@@ -1798,7 +1923,7 @@ async function handle(req, res) {
         // 按 cycle 天数把步骤摊到计划周期内，使「今天要处理」「按截止时间」等能力对新任务同样生效
         const day = dayAdd(startDay, Math.min(cycleDays - 1, Math.floor(i * cycleDays / Math.max(1, steps.length))));
         const due = dueIsoOf(day);
-        stmt.run(tid, planId, uid, null, id, vault.enc(step), null, item.priority, Number(s.minutes) || 25, due, due, due, nextTaskOrder + i, 'teal');
+        stmt.run(tid, planId, uid, null, id, vault.enc(step), null, item.priority, Number(s.minutes) || 25, due, due, due, nextTaskOrder + i, '');
         createReminders({ id: tid, due_at: due });
         logEvent(tid, 'created', null, { source: 'backlog', estimate_minutes: Number(s.minutes) || 25 });
       });
@@ -1853,6 +1978,8 @@ const ACTION_RULES = [
   [/^\/api\/tasks\/[^/]+\/meta$/, '编辑任务'],
   [/^\/api\/tasks\/[^/]+\/adjust$/, '调整任务截止日'],
   [/^\/api\/admin\/users\/batch-delete$/, '批量删除账号'],
+  [/^\/api\/access\/add$/, '添加访问规则'],
+  [/^\/api\/access\/remove$/, '移除访问规则'],
   [/^\/api\/checkins$/, '补记打卡'],
   [/^\/api\/weekly$/, '保存周报'],
   [/^\/api\/plans\/[^/]+\/void$/, '作废计划'],
@@ -1897,6 +2024,7 @@ const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/statu
   async function handleRequest(request) {
     const res = new ResAdapter();
     const d1On = await ensureD1();
+    seedDefaultWhitelist(); // 首次运行把默认白名单写入规则表，之后以界面增删为准
     let url;
     try { url = new URL(request.url); }
     catch { return new Response(JSON.stringify({ error: '请求无效' }), { status: 400, headers: { 'Content-Type': 'application/json' } }); }
