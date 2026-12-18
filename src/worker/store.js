@@ -435,14 +435,17 @@ function accessRulesOf(kind) {
 function seedDefaultWhitelist() {
   try {
     const hasKv = !!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name = 'kv'").get();
-    if (hasKv && db.prepare("SELECT v FROM kv WHERE k = 'access_default_loaded'").get()) return;
     const raw = String(env.DEFAULT_IP_WHITELIST || DEFAULT_ALLOW.join(','));
+    // 标记存的是「已 seed 的默认配置串」：默认值变化时自动补齐新增规则，
+    // 但用户手动删除某条默认规则不会被补回（配置串没变，直接返回）。
+    const mark = hasKv ? db.prepare("SELECT v FROM kv WHERE k = 'access_default_loaded'").get()?.v : null;
+    if (mark === raw) return;
     for (const part of raw.split(',')) {
       const ip = normalizeRuleIp(part);
       if (ip) db.prepare('INSERT OR IGNORE INTO access_rules (id, kind, ip, note) VALUES (?, ?, ?, ?)')
         .run(randomUUID(), 'whitelist', ip, '系统默认放行');
     }
-    if (hasKv) db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('access_default_loaded', '1')").run();
+    if (hasKv) db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('access_default_loaded', ?)").run(raw);
   } catch (e) { console.error('[默认白名单初始化]', String(e)); }
 }
 function ipAccessDecision(ip) {
@@ -1073,7 +1076,8 @@ async function handle(req, res) {
   const access = ipAccessDecision(ip);
   if (!access.ok) {
     audit('IP_BLOCKED', ip, `reason=${access.reason}`);
-    return send(res, 403, { error: '当前 IP 不允许访问此系统，请联系管理员加入白名单' });
+    // 回传请求方自己的 IP，便于联系管理员时直接提供、也便于运维核对边缘网络出口
+    return send(res, 403, { error: '当前 IP 不允许访问此系统，请联系管理员加入白名单', ip: normalizeIp(ip), reason: access.reason });
   }
   // 2) 同源校验：配合 SameSite=Strict 阻断 CSRF
   if (method !== 'GET' && method !== 'HEAD' && !hostGate.originOk(req.headers.origin, req.headers.host)) {
