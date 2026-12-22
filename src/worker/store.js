@@ -1564,7 +1564,7 @@ async function handle(req, res) {
       return send(res, 200, { ok: !inDo && !inD1, inDo, inD1, note: '删除后经 D1 双向回补仍不复活' });
     }
     const TEST_RE = /^(?:v1[6-9]b?|v2\d(?:ui|p|l|a|b)?|live2\d|cdp|diag|zyclean|test)\d+$/i;
-    const TEST_IP_RE = /^(?:10\.0\.34\.|10\.99\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|172\.16\.99\.)/;
+    const TEST_IP_RE = /^(?:10\.0\.34\.|10\.99\.|192\.0\.2\.|192\.168\.192\.|198\.51\.100\.|203\.0\.113\.|172\.16\.99\.)/;
     const accounts = db.prepare('SELECT id, user_id, username FROM accounts').all()
       .filter((r) => TEST_RE.test(String(r.username)) && !isSuper(r.user_id));
     const testUserIds = new Set(accounts.map((r) => r.user_id));
