@@ -1558,22 +1558,28 @@ async function handle(req, res) {
     const testNames = new Set(accounts.map((r) => String(r.username).toLowerCase()));
     const rules = db.prepare('SELECT id, kind, ip, note FROM access_rules').all()
       .filter((r) => TEST_IP_RE.test(String(r.ip)) || /验收|测试/.test(String(r.note || '')));
+    const allUserIds = new Set(db.prepare('SELECT id FROM users').all().map((r) => r.id));
     const logs = db.prepare('SELECT id, user_id, username, detail FROM event_logs').all()
       .filter((r) => {
-        if (testUserIds.has(r.user_id) || testNames.has(String(r.username || '').toLowerCase())) return true;
+        if (testUserIds.has(r.user_id) || TEST_RE.test(String(r.username || ''))) return true;
         const d = String(r.detail || '');
         const ip = d.match(/\b\d{1,3}(?:\.\d{1,3}){3}(?:\/\d+|\.\*)?\b/)?.[0] || '';
-        return TEST_IP_RE.test(ip) || [...testNames].some((n) => n.length >= 6 && d.toLowerCase().includes(n));
+        return TEST_IP_RE.test(ip) || /user=(?:v1[6-9]b?|v2\d(?:ui|p|l|a|b)?|live2\d|cdp|diag|zyclean|test)\d+/i.test(d)
+          || [...testNames].some((n) => n.length >= 6 && d.toLowerCase().includes(n));
       });
     const devices = db.prepare('SELECT id, user_id, label, last_ip FROM trusted_devices').all()
-      .filter((r) => testUserIds.has(r.user_id) || /验收|测试/.test(String(r.label || '')) || TEST_IP_RE.test(String(r.last_ip || '')));
+      .filter((r) => testUserIds.has(r.user_id) || !allUserIds.has(r.user_id)
+        || /验收|测试/.test(String(r.label || '')) || TEST_IP_RE.test(String(r.last_ip || '')));
     const report = {
       accounts: accounts.map((r) => r.username),
       eventLogs: logs.length,
       accessRules: rules.map((r) => `${r.kind}:${r.ip}`),
       devices: devices.length
     };
-    if (b.dryRun) return send(res, 200, { ok: true, dryRun: true, ...report });
+    if (b.dryRun) {
+      const allRules = db.prepare('SELECT kind, ip, note FROM access_rules ORDER BY kind, ip').all();
+      return send(res, 200, { ok: true, dryRun: true, ...report, allRules });
+    }
     for (const a of accounts) {
       deleteAccountCascade(a.user_id);
       clearLoginFail(`u:${String(a.username).toLowerCase()}`);
