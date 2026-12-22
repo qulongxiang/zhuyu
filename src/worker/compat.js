@@ -416,4 +416,13 @@ CREATE INDEX IF NOT EXISTS idx_logs_task ON logs(task_id, occurred_at);
 CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_backlog_user ON backlog_items(user_id, status);
 CREATE INDEX IF NOT EXISTS idx_snapshots_user ON snapshots(user_id, created_at);
+-- v24.1 写语句日志：持久化 DO 的 INSERT/UPDATE/DELETE，冷启动与周期回补前按序重放到 D1，
+-- 确保删除操作不会被 INSERT OR IGNORE 的双向补齐复活（白名单移除、测试账号清理的根因修复）。
+CREATE TABLE IF NOT EXISTS sync_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  query TEXT NOT NULL,
+  args TEXT NOT NULL DEFAULT '[]',
+  applied INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_sync_log_pending ON sync_log(applied, id);
 `;

@@ -117,6 +117,8 @@ async function ensureD1() {
           } catch (e2) { console.error('[D1 列补齐]', table, col, String(e2)); }
         }
       }
+      // 先重放 DO 上累积的删除/更新，再做双向补齐，避免已删除行从 D1 复活。
+      await replaySyncLog(conn);
       // 冷启动必做一次双向回补（含首次握手），不再依赖一次性的 d1-synced 标记。
       await resyncBothWays(conn);
       db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('d1-synced', '1')").run();
@@ -126,24 +128,55 @@ async function ensureD1() {
   }
   const ok = await d1Ready;
   // 长时间运行的 DO 也定期回补，防止异步镜像失败造成两侧漂移。
-  if (ok && Date.now() - lastResyncAt > RESYNC_INTERVAL_MS) await resyncBothWays(conn);
+  if (ok && Date.now() - lastResyncAt > RESYNC_INTERVAL_MS) {
+    await replaySyncLog(conn);
+    await resyncBothWays(conn);
+  }
   return ok;
+}
+// 把 DO 已执行的写语句（含 DELETE / UPDATE）按原顺序持久化并可靠重放到 D1。
+// 关键：冷启动与周期回补在 INSERT OR IGNORE 之前必须先跑这里，否则 D1 中已删除的行
+// 会被双向补齐重新插入 DO，表现为「白名单移除失败」「测试账号/日志反复复活」。
+async function replaySyncLog(conn) {
+  let rows;
+  try {
+    rows = db.sql.exec('SELECT id, query, args FROM sync_log WHERE applied = 0 ORDER BY id').toArray();
+  } catch { return; }
+  if (!rows.length) return;
+  for (let i = 0; i < rows.length; i += RESYNC_BATCH) {
+    const group = rows.slice(i, i + RESYNC_BATCH);
+    const parsed = group.map((r) => {
+      try { return JSON.parse(r.args || '[]'); }
+      catch { return []; }
+    });
+    const stmts = group.map((r, j) => conn.prepare(r.query).bind(...parsed[j]));
+    const ok = new Array(group.length).fill(true);
+    try { await conn.batch(stmts); }
+    catch (e) {
+      console.error('[sync_log 批量重放失败，逐条重试]', String(e));
+      for (let j = 0; j < group.length; j++) {
+        try { await stmts[j].run(); }
+        catch (e2) { ok[j] = false; console.error('[sync_log 单条重放失败]', group[j].query, String(e2)); }
+      }
+    }
+    for (let j = 0; j < group.length; j++) {
+      if (ok[j]) db.sql.exec('UPDATE sync_log SET applied = 1 WHERE id = ?', group[j].id).toArray();
+    }
+  }
 }
 async function flushD1(writes) {
   const conn = d1();
   if (!conn || !writes.length) return;
-  // D1 建表已是最新结构，ALTER 只用于旧 DO 库升级，无需重放。
-  const stmts = writes
-    .filter((w) => !/^alter\s+table/i.test(w.query.trim()))
-    .map((w) => conn.prepare(w.query).bind(...w.args));
-  if (!stmts.length) return;
-  try { await conn.batch(stmts); }
-  catch (e) {
-    console.error('[D1 批量写入失败，逐条重试]', String(e));
-    for (const s of stmts) {
-      try { await s.run(); } catch (e2) { console.error('[D1 单条写入失败]', String(e2)); }
+  // 先写入 DO 的持久化日志（绕过 SqlDb.record，避免递归），再按序重放；
+  // 即使本次批量重放中断，下一次请求或冷启动也会从未应用位置继续，不会丢删除。
+  try {
+    for (const w of writes) {
+      if (/^alter\s+table/i.test(w.query.trim())) continue;
+      db.sql.exec('INSERT INTO sync_log (query, args, applied) VALUES (?, ?, 0)',
+        w.query, JSON.stringify(w.args || [])).toArray();
     }
-  }
+  } catch (e) { console.error('[sync_log 记录失败]', String(e)); }
+  await replaySyncLog(conn);
 }
 
 const limiters = {
@@ -1510,27 +1543,47 @@ async function handle(req, res) {
     clearLoginFail(`u:${uname.toLowerCase()}`);
     return send(res, 200, { ok: true, username: uname });
   }
-  // 运维清理：仅服务端密钥可用，严格限定测试账号命名前缀，避免误删真实账号
+  // 运维清理：仅部署密钥可用，覆盖测试账号及其在用户管理 / 日志 / 白名单 / 信任设备中的全部产物。
+  // 支持 dryRun=true 先核对清单；严格按测试前缀与测试网段匹配，避免误删真实账号与管理员规则。
   if (method === 'POST' && p === '/api/admin/cleanup-test-accounts') {
     const b = await readBody(req);
     const secret = String(env.RESET_PASSWORD || '');
     if (!secret || String(b.key || '') !== secret) return send(res, 403, { error: '无权执行清理' });
-    const TEST_RE = /^(?:v1[6-9]b?|v2\d(?:ui|p|l|a|b)?|live2\d|cdp|diag|zyclean)\d+$/i;
-    const rows = db.prepare('SELECT user_id, username FROM accounts').all();
-    const deleted = [];
-    for (const r of rows) {
-      if (!TEST_RE.test(String(r.username)) || isSuper(r.user_id)) continue;
-      deleteAccountCascade(r.user_id);
-      clearLoginFail(`u:${String(r.username).toLowerCase()}`);
-      deleted.push(r.username);
+    const TEST_RE = /^(?:v1[6-9]b?|v2\d(?:ui|p|l|a|b)?|live2\d|cdp|diag|zyclean|test)\d+$/i;
+    const TEST_IP_RE = /^(?:10\.0\.34\.|10\.99\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|172\.16\.99\.)/;
+    const accounts = db.prepare('SELECT id, user_id, username FROM accounts').all()
+      .filter((r) => TEST_RE.test(String(r.username)) && !isSuper(r.user_id));
+    const testUserIds = new Set(accounts.map((r) => r.user_id));
+    const testNames = new Set(accounts.map((r) => String(r.username).toLowerCase()));
+    const rules = db.prepare('SELECT id, kind, ip, note FROM access_rules').all()
+      .filter((r) => TEST_IP_RE.test(String(r.ip)) || /验收|测试/.test(String(r.note || '')));
+    const logs = db.prepare('SELECT id, user_id, username, detail FROM event_logs').all()
+      .filter((r) => {
+        if (testUserIds.has(r.user_id) || testNames.has(String(r.username || '').toLowerCase())) return true;
+        const d = String(r.detail || '');
+        const ip = d.match(/\b\d{1,3}(?:\.\d{1,3}){3}(?:\/\d+|\.\*)?\b/)?.[0] || '';
+        return TEST_IP_RE.test(ip) || [...testNames].some((n) => n.length >= 6 && d.toLowerCase().includes(n));
+      });
+    const devices = db.prepare('SELECT id, user_id, label, last_ip FROM trusted_devices').all()
+      .filter((r) => testUserIds.has(r.user_id) || /验收|测试/.test(String(r.label || '')) || TEST_IP_RE.test(String(r.last_ip || '')));
+    const report = {
+      accounts: accounts.map((r) => r.username),
+      eventLogs: logs.length,
+      accessRules: rules.map((r) => `${r.kind}:${r.ip}`),
+      devices: devices.length
+    };
+    if (b.dryRun) return send(res, 200, { ok: true, dryRun: true, ...report });
+    for (const a of accounts) {
+      deleteAccountCascade(a.user_id);
+      clearLoginFail(`u:${String(a.username).toLowerCase()}`);
     }
-    // 只清理由这些测试账号产生的审计日志，不触碰真实账号的记录
-    if (deleted.length) {
-      const delLog = db.prepare('DELETE FROM event_logs WHERE username = ?');
-      for (const name of deleted) delLog.run(name);
+    for (const l of logs) db.prepare('DELETE FROM event_logs WHERE id = ?').run(l.id);
+    for (const r of rules) db.prepare('DELETE FROM access_rules WHERE id = ?').run(r.id);
+    for (const d of devices) db.prepare('DELETE FROM trusted_devices WHERE id = ?').run(d.id);
+    if (report.accounts.length + report.eventLogs + report.accessRules.length + report.devices.length) {
       scheduleBackup('cleanup-test-accounts');
     }
-    return send(res, 200, { ok: true, deleted });
+    return send(res, 200, { ok: true, dryRun: false, ...report });
   }
 
   // ---------- v24 访问权限：分层控制、IP 规则、可信设备与一次性授权码 ----------
