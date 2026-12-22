@@ -2222,7 +2222,7 @@ const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/statu
         if (!res.headersSent) send(res, 413, { error: '请求内容过大' });
       } else {
         console.error('[未处理异常]', err);
-        if (!res.headersSent) send(res, 500, { error: '服务器内部错误' });
+        if (!res.headersSent) send(res, 500, { error: '服务器内部错误', debug: String(err?.message || err).slice(0, 200) });
       }
     }
     if (lastUid) maybeAutoBackup(lastUid);
