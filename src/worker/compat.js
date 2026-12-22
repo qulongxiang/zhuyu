@@ -93,6 +93,8 @@ export class ResAdapter {
 		for (const [k, v] of Object.entries(headers)) this.headers.set(k, v);
 	}
 	setHeader(k, v) { this.headers.set(k, v); }
+	getHeader(k) { return this.headers.get(k); }
+	appendHeader(k, v) { this.headers.append(k, v); }
 	removeHeader(k) { this.headers.delete(k); }
 	end(data) { this.body = data ?? ''; }
 	get headersSent() { return this.body !== null; }

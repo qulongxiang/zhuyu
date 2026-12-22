@@ -477,9 +477,13 @@ function deviceTokenFromReq(req) {
     .find((s) => s.startsWith(`${DEVICE_COOKIE}=`))?.slice(DEVICE_COOKIE.length + 1) || '';
 }
 function setDeviceCookie(res, token) {
-  const cur = String(res.getHeader('Set-Cookie') || '');
   const line = `${DEVICE_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${DEVICE_DAYS * 86400}`;
-  res.setHeader('Set-Cookie', cur ? `${cur}, ${line}` : line);
+  // Workers 的 Headers.append 会生成独立的 Set-Cookie 头，避免与会话 Cookie 合并造成解析歧义
+  if (typeof res.appendHeader === 'function') res.appendHeader('Set-Cookie', line);
+  else {
+    const cur = String(res.getHeader?.('Set-Cookie') || '');
+    res.setHeader('Set-Cookie', cur ? `${cur}, ${line}` : line);
+  }
 }
 function trustedDeviceOf(uid, token) {
   if (!uid || !token) return null;
@@ -2222,7 +2226,7 @@ const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/statu
         if (!res.headersSent) send(res, 413, { error: '请求内容过大' });
       } else {
         console.error('[未处理异常]', err);
-        if (!res.headersSent) send(res, 500, { error: '服务器内部错误', debug: String(err?.message || err).slice(0, 200) });
+        if (!res.headersSent) send(res, 500, { error: '服务器内部错误' });
       }
     }
     if (lastUid) maybeAutoBackup(lastUid);
