@@ -1515,7 +1515,7 @@ async function handle(req, res) {
     const b = await readBody(req);
     const secret = String(env.RESET_PASSWORD || '');
     if (!secret || String(b.key || '') !== secret) return send(res, 403, { error: '无权执行清理' });
-    const TEST_RE = /^(?:v1[6-9]b?|v2[0-2](?:ui|p)?|live2[0-2]|cdp)\d+$/i;
+    const TEST_RE = /^(?:v1[6-9]b?|v2\d(?:ui|p|l|a|b)?|live2\d|cdp|diag|zyclean)\d+$/i;
     const rows = db.prepare('SELECT user_id, username FROM accounts').all();
     const deleted = [];
     for (const r of rows) {
