@@ -1550,6 +1550,19 @@ async function handle(req, res) {
     const b = await readBody(req);
     const secret = String(env.RESET_PASSWORD || '');
     if (!secret || String(b.key || '') !== secret) return send(res, 403, { error: '无权执行清理' });
+    // 运维自检：在 kv 表插入一条瞬时键并删除，随后强制走 D1 双向回补，
+    // 验证「删除已同步到 D1，且不会被 INSERT OR IGNORE 复活」。自检不留任何数据。
+    if (b.selfCheck && d1()) {
+      const keyName = 'sync-check-' + randomUUID().slice(0, 8);
+      db.prepare('INSERT INTO kv (k, v) VALUES (?, ?)').run(keyName, '1');
+      await flushD1(db.takeWrites());
+      db.prepare('DELETE FROM kv WHERE k = ?').run(keyName);
+      await flushD1(db.takeWrites());
+      await resyncBothWays(d1());
+      const inDo = !!db.prepare('SELECT k FROM kv WHERE k = ?').get(keyName);
+      const inD1 = !!(await d1().prepare('SELECT k FROM kv WHERE k = ?').bind(keyName).first());
+      return send(res, 200, { ok: !inDo && !inD1, inDo, inD1, note: '删除后经 D1 双向回补仍不复活' });
+    }
     const TEST_RE = /^(?:v1[6-9]b?|v2\d(?:ui|p|l|a|b)?|live2\d|cdp|diag|zyclean|test)\d+$/i;
     const TEST_IP_RE = /^(?:10\.0\.34\.|10\.99\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|172\.16\.99\.)/;
     const accounts = db.prepare('SELECT id, user_id, username FROM accounts').all()
