@@ -1170,7 +1170,8 @@ function restoreBackupFile(name, uid) {
   return { ok: true, restored: name, scope: 'current-account' };
 }
 
-const PUBLIC_API = new Set(['/api/auth/state', '/api/captcha', '/api/auth/register', '/api/auth/login', '/api/auth/reset-request']);
+// 运维清理接口由部署密钥强鉴权，不依赖登录会话（避免为清理测试数据反而创建测试账号）。
+const PUBLIC_API = new Set(['/api/auth/state', '/api/captcha', '/api/auth/register', '/api/auth/login', '/api/auth/reset-request', '/api/admin/cleanup-test-accounts']);
 
 async function handle(req, res) {
   const ip = normalizeIp(req.socket?.remoteAddress);
