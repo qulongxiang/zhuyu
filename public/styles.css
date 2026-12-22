@@ -853,6 +853,12 @@ main { gap: 26px; }
 .access-item button { min-height: 36px; padding: 4px 10px; font-size: var(--t-1); border: 1px solid var(--line-strong);
   background: var(--surface-2); border-radius: var(--r-sm); white-space: nowrap; }
 .access-item button:hover { border-color: var(--danger); color: var(--danger); }
+.access-grant { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 10px 0 4px;
+  padding: 10px 14px; border: 1px solid var(--accent); border-radius: var(--r-sm); background: var(--surface); font-size: var(--t-2); }
+.access-grant b { font-family: var(--font-mono); font-size: 18px; letter-spacing: 3px; color: var(--ink); }
+.access-devices { margin-top: 16px; }
+.access-devices h4 { font-size: var(--t-3); margin: 4px 0 8px; display: flex; gap: 8px; align-items: baseline; }
+.auth-foot { display: flex; justify-content: flex-end; gap: 16px; flex-wrap: wrap; }
 @media (max-width: 768px) {
   .access-grid { grid-template-columns: 1fr; }
   .access-add { flex-wrap: wrap; }

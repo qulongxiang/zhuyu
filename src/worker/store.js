@@ -6,13 +6,17 @@ import { DurableObject } from 'cloudflare:workers';
 import {
   SqlDb, ResAdapter, createVault, createHostGate, createLimiter, createAudit,
   applySecurityHeaders, normalizeIp, isLoopback, publicError, SCHEMA_SQL, DB_TABLES, upsertSql, insertIgnoreSql,
-  D1_ENSURE_COLUMNS, randomUUID, randomBytes, randomInt, scryptSync, timingSafeEqual, Buffer
+  D1_ENSURE_COLUMNS, randomUUID, randomBytes, randomInt, scryptSync, timingSafeEqual, createHash, Buffer
 } from './compat.js';
 
 export function createStore(ctx, env) {
 const OWNER_ID = 'u-local';
 const SESSION_COOKIE = 'pt_session';
 const SESSION_DAYS = 7;
+// v24 可信设备：长期设备令牌只存 SHA-256 指纹，解决动态公网 IP 下反复被白名单拦截的问题
+const DEVICE_COOKIE = 'pt_device';
+const DEVICE_DAYS = 365;
+const DEVICE_CODE_TTL_MS = 5 * 60 * 1000;
 // 会话空闲上限：20 分钟无任何操作即失效，必须重新输入验证码并点击登录，不允许静默自动登录。
 const SESSION_IDLE_MS = 20 * 60 * 1000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
@@ -148,7 +152,8 @@ const limiters = {
   login: createLimiter({ windowMs: 10 * 60000, max: 12, label: 'login' }),
   register: createLimiter({ windowMs: 3600000, max: 8, label: 'register' }),
   resetReq: createLimiter({ windowMs: 600000, max: 6, label: 'resetReq' }),
-  heavy: createLimiter({ windowMs: 60000, max: 20, label: 'heavy' })
+  heavy: createLimiter({ windowMs: 60000, max: 20, label: 'heavy' }),
+  deviceCode: createLimiter({ windowMs: 60000, max: 10, label: 'deviceCode' })
 };
 // 登录失败锁定：同一账号连续失败达到阈值后临时拒绝（不区分账号是否存在，避免枚举）
 const LOGIN_FAIL_MAX = 6;
@@ -448,17 +453,90 @@ function seedDefaultWhitelist() {
     if (hasKv) db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('access_default_loaded', ?)").run(raw);
   } catch (e) { console.error('[默认白名单初始化]', String(e)); }
 }
+// v24 分层访问控制：黑名单永远硬拒绝；白名单退化为「可信网络」（免设备授权、自动信任设备）；
+// 非白名单 IP 仍可打开登录页，由账号密码 + 验证码 + 可信设备 / 一次性授权码决定能否进入。
+// 需要临时锁死时，在 Cloudflare 后台设置 IP_STRICT=1 即恢复 v23 的硬白名单行为。
 function ipAccessDecision(ip) {
-  // 紧急恢复开关：Cloudflare 后台设置 IP_ACCESS_OFF=1 可临时关闭门禁，避免误配白名单把自己锁在外面
+  // 紧急恢复开关：Cloudflare 后台设置 IP_ACCESS_OFF=1 可临时关闭门禁，避免误配规则把自己锁在外面
   if (String(env.IP_ACCESS_OFF || '') === '1') return { ok: true, reason: 'disabled' };
   const clean = normalizeIp(ip);
   if (!clean || isLoopback(clean) || clean.startsWith('127.')) return { ok: true, reason: 'loopback' };
   const black = accessRulesOf('blacklist');
   if (black.some((r) => ipMatchesRule(clean, r.ip))) return { ok: false, reason: 'blacklist' };
   const white = accessRulesOf('whitelist');
-  if (!white.length) return { ok: true, reason: 'no-whitelist' };
-  return white.some((r) => ipMatchesRule(clean, r.ip))
-    ? { ok: true, reason: 'whitelist' } : { ok: false, reason: 'not-in-whitelist' };
+  if (white.some((r) => ipMatchesRule(clean, r.ip))) return { ok: true, reason: 'whitelist' };
+  if (String(env.IP_STRICT || '') === '1') return { ok: false, reason: 'not-in-whitelist' };
+  return { ok: true, reason: 'unlisted' };
+}
+
+// ---------- v24：可信设备与一次性设备授权码 ----------
+const deviceHash = (token) => createHash('sha256').update(String(token || '')).digest('hex');
+function deviceTokenFromReq(req) {
+  const cookie = String(req.headers.cookie || '');
+  return cookie.split(';').map((s) => s.trim())
+    .find((s) => s.startsWith(`${DEVICE_COOKIE}=`))?.slice(DEVICE_COOKIE.length + 1) || '';
+}
+function setDeviceCookie(res, token) {
+  const cur = String(res.getHeader('Set-Cookie') || '');
+  const line = `${DEVICE_COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${DEVICE_DAYS * 86400}`;
+  res.setHeader('Set-Cookie', cur ? `${cur}, ${line}` : line);
+}
+function trustedDeviceOf(uid, token) {
+  if (!uid || !token) return null;
+  try { return db.prepare('SELECT * FROM trusted_devices WHERE user_id = ? AND token_hash = ?').get(uid, deviceHash(token)) || null; }
+  catch { return null; }
+}
+function isTrustedDevice(uid, req) {
+  return !!trustedDeviceOf(uid, deviceTokenFromReq(req));
+}
+function trustDevice(uid, res, req, ip, label) {
+  const oldToken = deviceTokenFromReq(req);
+  const existing = trustedDeviceOf(uid, oldToken);
+  if (existing && oldToken) {
+    db.prepare('UPDATE trusted_devices SET last_ip = ?, last_seen_at = ? WHERE id = ?').run(normalizeIp(ip), nowISO(), existing.id);
+    setDeviceCookie(res, oldToken);
+    return existing.id;
+  }
+  const token = Buffer.from(randomBytes(32)).toString('base64url');
+  const id = randomUUID();
+  db.prepare('INSERT INTO trusted_devices (id, user_id, token_hash, label, last_ip, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(id, uid, deviceHash(token), String(label || '').slice(0, 40) || null, normalizeIp(ip), nowISO(), nowISO());
+  setDeviceCookie(res, token);
+  return id;
+}
+function newDeviceCode() {
+  let code = '';
+  for (let i = 0; i < 6; i++) code += String(randomInt(10));
+  const expiresAt = Date.now() + DEVICE_CODE_TTL_MS;
+  db.prepare('INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)')
+    .run(`device_code:${code}`, JSON.stringify({ expiresAt }));
+  try {
+    for (const r of db.prepare("SELECT k, v FROM kv WHERE k LIKE 'device_code:%'").all()) {
+      let exp = 0;
+      try { exp = JSON.parse(r.v).expiresAt || 0; } catch {}
+      if (exp < Date.now()) db.prepare('DELETE FROM kv WHERE k = ?').run(r.k);
+    }
+  } catch {}
+  return { code, expiresAt: new Date(expiresAt).toISOString(), ttlMinutes: 5 };
+}
+function consumeDeviceCode(raw) {
+  const code = String(raw || '').trim();
+  if (!/^\d{6}$/.test(code)) return false;
+  const key = `device_code:${code}`;
+  const row = db.prepare('SELECT v FROM kv WHERE k = ?').get(key);
+  if (!row) return false;
+  let data;
+  try { data = JSON.parse(row.v); } catch { return false; }
+  if (!data || !(data.expiresAt > Date.now())) return false;
+  db.prepare('DELETE FROM kv WHERE k = ?').run(key);
+  return true;
+}
+// 登录/注册门槛：可信网络直接放行；陌生网络下必须已有可信设备或一次性授权码。
+function deviceGate(uid, req, ip, access, body) {
+  if (access.reason === 'whitelist' || access.reason === 'loopback' || access.reason === 'disabled') return 'network';
+  if (isTrustedDevice(uid, req)) return 'device';
+  if (consumeDeviceCode(body?.deviceCode)) return 'code';
+  return null;
 }
 function touchLogin(uid) {
   ensureProfile(uid, usernameOf(uid));
@@ -476,7 +554,7 @@ function deleteAccountCascade(targetId) {
   db.prepare('UPDATE plans SET parent_id = NULL WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM plans WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM backlog_items WHERE user_id = ?').run(targetId);
-  for (const table of ['suggestions', 'snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions', 'task_checkins', 'weekly_reports']) {
+  for (const table of ['suggestions', 'snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions', 'task_checkins', 'weekly_reports', 'trusted_devices']) {
     db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(targetId);
   }
   db.prepare('DELETE FROM accounts WHERE user_id = ?').run(targetId);
@@ -1072,12 +1150,13 @@ async function handle(req, res) {
     audit('BAD_HOST', ip, `host=${String(req.headers.host || '').slice(0, 80)}`);
     return send(res, 403, { error: '不允许的访问地址' });
   }
-  // 1.5) IP 访问权限：黑名单优先；白名单为空表示不限制；命中白名单才放行
+  // 1.5) IP 访问权限：黑名单硬拒绝；严格模式下非白名单 IP 硬拒绝；
+  //      正常模式下白名单仅作为「可信网络」，非白名单 IP 由登录环节的设备信任层把关。
   const access = ipAccessDecision(ip);
   if (!access.ok) {
     audit('IP_BLOCKED', ip, `reason=${access.reason}`);
     // 回传请求方自己的 IP，便于联系管理员时直接提供、也便于运维核对边缘网络出口
-    return send(res, 403, { error: '当前 IP 不允许访问此系统，请联系管理员加入白名单', ip: normalizeIp(ip), reason: access.reason });
+    return send(res, 403, { error: access.reason === 'blacklist' ? '当前 IP 已被列入黑名单，禁止访问' : '严格模式已开启，当前 IP 不在白名单内，请联系管理员', ip: normalizeIp(ip), reason: access.reason });
   }
   // 2) 同源校验：配合 SameSite=Strict 阻断 CSRF
   if (method !== 'GET' && method !== 'HEAD' && !hostGate.originOk(req.headers.origin, req.headers.host)) {
@@ -1134,6 +1213,12 @@ async function handle(req, res) {
     if (password !== confirm) return send(res, 400, { error: '两次输入的密码不一致' });
     if (!useCaptcha(b.captchaId, b.captchaText)) return send(res, 400, { error: '验证码不正确或已过期' });
     if (accountByUsername(username)) return send(res, 409, { error: '这个账号名已被使用，请换一个或直接登录' });
+    // v24：陌生网络 + 陌生设备注册新账号需管理员一次性设备授权码
+    const regGate = deviceGate(null, req, ip, access, b);
+    if (!regGate) {
+      audit('DEVICE_BLOCKED', ip, `register=${username}`);
+      return send(res, 403, { error: '当前网络不在可信列表，注册新账号需填写管理员提供的一次性设备授权码', ip: normalizeIp(ip), needDeviceCode: true });
+    }
     // 每个账号创建独立的数据空间（user），彼此隔离
     const userId = randomUUID();
     db.prepare('INSERT INTO users (id, username, name) VALUES (?, ?, ?)').run(userId, username, nickname);
@@ -1143,8 +1228,9 @@ async function handle(req, res) {
     db.prepare('UPDATE user_profiles SET nickname = ?, last_login_at = ? WHERE user_id = ?').run(nickname, nowISO(), userId);
     const token = createSession(userId);
     setCookie(res, token);
+    trustDevice(userId, res, req, ip, b.deviceLabel);
     setAuditContext({ userId, username });
-    audit('REGISTER', ip, `user=${username}`);
+    audit('REGISTER', ip, `user=${username} gate=${regGate}`);
     scheduleBackup('register');
     return send(res, 200, { ok: true, username, nickname, userId });
   }
@@ -1171,12 +1257,19 @@ async function handle(req, res) {
       return send(res, 401, { error: '账号或密码不正确' });
     }
     clearLoginFail(failKey);
+    // v24：可信网络 / 已信任设备 / 一次性授权码三者满足其一即可登录并信任当前设备
+    const gate = deviceGate(acc.user_id, req, ip, access, b);
+    if (!gate) {
+      audit('DEVICE_BLOCKED', ip, `user=${username} reason=untrusted-device`);
+      return send(res, 403, { error: '当前网络不在可信列表，且此设备尚未授权。请让管理员在「数据安全 → 访问权限」生成一次性设备授权码后重试。', ip: normalizeIp(ip), needDeviceCode: true });
+    }
     const token = createSession(acc.user_id);
     touchLogin(acc.user_id);
     setCookie(res, token);
+    trustDevice(acc.user_id, res, req, ip, b.deviceLabel);
     setAuditContext({ userId: acc.user_id, username: acc.username });
-    audit('LOGIN_OK', ip, `user=${username}`);
-    return send(res, 200, { ok: true, username: acc.username });
+    audit('LOGIN_OK', ip, `user=${username} gate=${gate}`);
+    return send(res, 200, { ok: true, username: acc.username, trusted: true });
   }
 
   // ---------- 忘记密码：推送重置请求给管理员（未登录可用） ----------
@@ -1436,12 +1529,27 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, deleted });
   }
 
-  // ---------- v23 访问权限：IP 白名单 / 黑名单，仅管理员可写 ----------
+  // ---------- v24 访问权限：分层控制、IP 规则、可信设备与一次性授权码 ----------
   if (method === 'GET' && p === '/api/access') {
     const map = (rows) => rows.map((r) => ({ ip: r.ip, note: r.note || '', createdAt: r.created_at }));
     const whitelist = map(accessRulesOf('whitelist'));
     const blacklist = map(accessRulesOf('blacklist'));
-    return send(res, 200, { enabled: whitelist.length > 0, whitelist, blacklist, currentIp: ip });
+    const strict = String(env.IP_STRICT || '') === '1';
+    const cur = deviceTokenFromReq(req);
+    let devices = [];
+    if (isAdmin(uid)) {
+      try {
+        devices = db.prepare('SELECT d.*, u.username FROM trusted_devices d LEFT JOIN users u ON u.id = d.user_id ORDER BY d.last_seen_at DESC, d.rowid DESC').all()
+          .map((r) => ({ id: r.id, label: r.label || '', username: r.username || '', lastIp: r.last_ip || '', lastSeenAt: r.last_seen_at, createdAt: r.created_at, current: !!cur && r.token_hash === deviceHash(cur) }));
+      } catch {}
+    }
+    const m = /^(\d{1,3}\.(\d{1,3})\.(\d{1,3}))\.\d{1,3}$/.exec(normalizeIp(ip));
+    return send(res, 200, {
+      enabled: whitelist.length > 0, strict, mode: strict ? 'strict' : 'trusted-device',
+      whitelist, blacklist, currentIp: ip,
+      currentNetwork: m ? `${m[1]}.0/24` : '',
+      devices, currentTrusted: isTrustedDevice(uid, req)
+    });
   }
   if (method === 'POST' && p === '/api/access/add') {
     if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
@@ -1468,6 +1576,47 @@ async function handle(req, res) {
     audit('ACCESS_REMOVE', ip, `kind=${kind} rule=${rule}`);
     scheduleBackup('access-remove');
     return send(res, 200, { ok: true });
+  }
+  // 管理员生成一次性 6 位设备授权码（5 分钟内有效，用后即焚），用于新设备首次接入陌生网络
+  if (method === 'POST' && p === '/api/access/device-code') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const l = limiters.deviceCode.check(ip);
+    if (!l.ok) return send(res, 429, { error: '授权码生成过于频繁，请稍后再试' });
+    const grant = newDeviceCode();
+    audit('DEVICE_CODE', ip, `code=${grant.code}`);
+    return send(res, 201, { ok: true, ...grant });
+  }
+  // 移除可信设备；管理员可移除任意设备，普通用户仅可移除自己的设备
+  if (method === 'POST' && p === '/api/access/device/remove') {
+    const b = await readBody(req);
+    const id = String(b.id || '').trim();
+    if (!id) return send(res, 400, { error: '请选择要移除的设备' });
+    const row = db.prepare('SELECT * FROM trusted_devices WHERE id = ?').get(id);
+    if (!row) return send(res, 404, { error: '设备不存在' });
+    if (row.user_id !== uid && !isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    db.prepare('DELETE FROM trusted_devices WHERE id = ?').run(id);
+    const cur = deviceTokenFromReq(req);
+    if (cur && row.token_hash === deviceHash(cur)) {
+      res.setHeader('Set-Cookie', `${DEVICE_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
+    }
+    audit('DEVICE_REVOKE', ip, `device=${id} user=${usernameOf(row.user_id)}`);
+    return send(res, 200, { ok: true });
+  }
+  // 一键把当前网络（/24 网段）加入可信网络，减少频繁逐 IP 添加
+  if (method === 'POST' && p === '/api/access/remember-network') {
+    if (!isAdmin(uid)) return send(res, 403, { error: '需要管理员权限' });
+    const b = await readBody(req);
+    const net = b.scope === 'ip' ? normalizeRuleIp(ip) : (/^(\d{1,3}\.(\d{1,3})\.(\d{1,3}))\.\d{1,3}$/.exec(normalizeIp(ip)) || [])[0]
+      ? `${/^(\d{1,3}\.(\d{1,3})\.(\d{1,3}))\.\d{1,3}$/.exec(normalizeIp(ip))[1]}.0/24` : normalizeRuleIp(ip);
+    if (!net) return send(res, 400, { error: '无法识别当前网络，请手动添加规则' });
+    const exists = accessRulesOf('whitelist').some((r) => r.ip === net);
+    if (!exists) {
+      db.prepare('INSERT INTO access_rules (id, kind, ip, note, created_at) VALUES (?, ?, ?, ?, ?)')
+        .run(randomUUID(), 'whitelist', net, '记住当前网络', nowISO());
+      audit('ACCESS_ADD', ip, `kind=whitelist rule=${net}`);
+      scheduleBackup('remember-network');
+    }
+    return send(res, 200, { ok: true, ip: net, existed: exists });
   }
 
   // ---------- 登录日志 / 操作日志 ----------
@@ -1984,6 +2133,9 @@ const ACTION_RULES = [
   [/^\/api\/admin\/users\/batch-delete$/, '批量删除账号'],
   [/^\/api\/access\/add$/, '添加访问规则'],
   [/^\/api\/access\/remove$/, '移除访问规则'],
+  [/^\/api\/access\/device-code$/, '生成设备授权码'],
+  [/^\/api\/access\/device\/remove$/, '移除可信设备'],
+  [/^\/api\/access\/remember-network$/, '记住当前网络'],
   [/^\/api\/checkins$/, '补记打卡'],
   [/^\/api\/weekly$/, '保存周报'],
   [/^\/api\/plans\/[^/]+\/void$/, '作废计划'],

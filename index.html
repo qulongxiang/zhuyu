@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=23" />
+  <link rel="stylesheet" href="/styles.css?v=24" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -98,9 +98,12 @@
           <label class="field"><span>验证码 <em>看不清点图片</em></span>
             <span class="captcha-row"><img id="captchaImg" alt="点击更换验证码" title="点击更换" /><input id="authCaptcha" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入图中字符" /></span>
           </label>
+          <label class="field" id="authDeviceWrap" hidden><span>设备授权码 <em>新设备接入陌生网络时填写</em></span>
+            <input id="authDeviceCode" autocomplete="off" inputmode="numeric" maxlength="6" placeholder="6 位数字，向管理员索取" />
+          </label>
           <p id="authErr" class="err"></p>
           <div class="auth-actions"><button type="submit" id="authSubmit" class="primary">登录</button></div>
-          <div class="auth-foot"><button type="button" id="forgotBtn" class="link-btn">忘记密码？</button></div>
+          <div class="auth-foot"><button type="button" id="forgotBtn" class="link-btn">忘记密码？</button><button type="button" id="authDeviceHelp" class="link-btn">新设备授权码？</button></div>
         </form>
 
         <form id="registerForm" class="auth-form" hidden autocomplete="off">
@@ -110,6 +113,9 @@
           <label class="field"><span>确认密码</span><input id="regConfirm" type="password" placeholder="再输入一次密码" /></label>
           <label class="field"><span>验证码 <em>看不清点图片</em></span>
             <span class="captcha-row"><img id="regCaptchaImg" alt="点击更换验证码" title="点击更换" /><input id="regCaptcha" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="输入图中字符" /></span>
+          </label>
+          <label class="field" id="regDeviceWrap" hidden><span>设备授权码 <em>新设备接入陌生网络时填写</em></span>
+            <input id="regDeviceCode" autocomplete="off" inputmode="numeric" maxlength="6" placeholder="6 位数字，向管理员索取" />
           </label>
           <p id="regErr" class="err"></p>
           <div class="auth-actions">
@@ -484,19 +490,29 @@
         <div class="sec-box sec-pane" data-sec="auto" hidden><h3>自动备份 <button id="backupNow" class="btn-ghost small">立即备份</button></h3><p class="muted left">每次改动后自动生成快照，保留最近 10 份。</p><div id="backupList" class="list"></div></div>
         <div class="sec-box sec-pane sec-pane-wide" data-sec="access" hidden>
           <h3>访问权限 <span id="accessStateChip" class="status-chip">检查中…</span></h3>
-          <p class="muted left">白名单为空时不限制 IP；添加白名单后，仅白名单内 IP 可访问本系统。黑名单内 IP 一律拒绝，且优先于白名单。支持精确 IP、CIDR（如 113.133.208.0/24）与通配（如 10.0.34.*）。本机回环地址始终放行。</p>
-          <div class="access-current">当前访问 IP：<b id="accessCurrentIp">—</b><button type="button" id="accessAddCurrent" class="btn-ghost small">将当前 IP 加入白名单</button></div>
+          <p class="muted left">分层防护：黑名单一律拒绝；IP 白名单作为「可信网络」，在该网络登录会自动信任当前设备。换到办公网、家庭网、移动 WiFi 或手机流量时，已信任设备无需重复授权；首次在新设备 + 陌生网络登录，需输入管理员生成的一次性设备授权码。支持精确 IP、CIDR（如 113.133.208.0/24）与通配（如 10.0.34.*）。</p>
+          <div class="access-current">
+            当前访问 IP：<b id="accessCurrentIp">—</b>
+            <button type="button" id="accessRememberNetwork" class="btn-ghost small">记住当前网络（/24）</button>
+            <button type="button" id="accessAddCurrent" class="btn-ghost small">仅记住当前 IP</button>
+            <button type="button" id="accessDeviceCodeBtn" class="btn-ghost small">生成设备授权码</button>
+          </div>
+          <div id="accessGrantBox" class="access-grant" hidden></div>
           <div class="access-grid">
             <div class="access-col">
-              <h4>IP 白名单 <span id="allowCount" class="muted">0 条</span></h4>
+              <h4>可信网络（白名单） <span id="allowCount" class="muted">0 条</span></h4>
               <div class="access-add"><input id="allowIp" placeholder="IP / CIDR / 通配" /><button type="button" id="allowAdd" class="primary small">添加白名单</button></div>
               <div id="allowList" class="list"></div>
             </div>
             <div class="access-col">
-              <h4>IP 黑名单 <span id="denyCount" class="muted">0 条</span></h4>
+              <h4>拒绝访问（黑名单） <span id="denyCount" class="muted">0 条</span></h4>
               <div class="access-add"><input id="denyIp" placeholder="IP / CIDR / 通配" /><button type="button" id="denyAdd" class="primary small">添加黑名单</button></div>
               <div id="denyList" class="list"></div>
             </div>
+          </div>
+          <div class="access-devices">
+            <h4>已信任设备 <span id="deviceCount" class="muted">0 台</span></h4>
+            <div id="deviceList" class="list"></div>
           </div>
         </div>
       </div>
@@ -504,6 +520,6 @@
 
   </main>
 
-  <script src="/app.js?v=23"></script>
+  <script src="/app.js?v=24"></script>
 </body>
 </html>

@@ -93,7 +93,10 @@ async function api(path, method = 'GET', body, timeoutMs = 30000) {
     try { data = await res.json(); } catch { data = { error: res.statusText }; }
     if (!res.ok) {
       if ((res.status === 401 || res.status === 423) && data.needLogin) showAuth('登录已失效，请重新登录');
-      throw new Error(data.error || '请求失败');
+      const err = new Error(data.error || '请求失败');
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     if (method !== 'GET') scheduleLogRefresh();
     return data;
@@ -1246,9 +1249,17 @@ $('forgotSubmit').onclick = async () => {
 const USER_RE = /^[\u4e00-\u9fa5A-Za-z0-9_]{2,40}$/;
 const pwdErr = (p) => p.length < 8 || p.length > 128 || /\s/.test(p) ? '密码需为 8–128 位且不含空格'
   : !/[A-Za-z]/.test(p) || !/[0-9]/.test(p) ? '密码需同时包含字母和数字' : '';
+// v24：新设备 + 陌生网络登录时展示一次性设备授权码输入框
+function revealDeviceCode(which) {
+  const wrap = $(which === 'auth' ? 'authDeviceWrap' : 'regDeviceWrap');
+  if (wrap && wrap.hidden) { wrap.hidden = false; ($(which === 'auth' ? 'authDeviceCode' : 'regDeviceCode') || {}).focus?.(); }
+}
+$('authDeviceHelp')?.addEventListener('click', () => revealDeviceCode('auth'));
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const body = { username: $('authUser').value.trim(), password: $('authPass').value, captchaId: $('captchaImg').dataset.id, captchaText: $('authCaptcha').value };
+  const dc = $('authDeviceCode').value.trim();
+  if (dc) body.deviceCode = dc;
   $('authErr').textContent = '';
   const miss = [];
   if (!body.username) miss.push('账号');
@@ -1257,7 +1268,7 @@ $('loginForm').addEventListener('submit', async (e) => {
   if (miss.length) { $('authErr').textContent = `请填写${miss.join('、')}`; return; }
   if (!USER_RE.test(body.username)) { $('authErr').textContent = '账号需为 2–40 位中文、字母、数字或下划线'; return; }
   try { await api('/api/auth/login', 'POST', body); await enterApp(); }
-  catch (err) { $('authErr').textContent = err.message; refreshCaptcha('auth'); }
+  catch (err) { $('authErr').textContent = err.message; if (err.data?.needDeviceCode) revealDeviceCode('auth'); refreshCaptcha('auth'); }
 });
 $('registerForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1266,6 +1277,8 @@ $('registerForm').addEventListener('submit', async (e) => {
     password: $('regPass').value, confirmPassword: $('regConfirm').value,
     captchaId: $('regCaptchaImg').dataset.id, captchaText: $('regCaptcha').value
   };
+  const dc = $('regDeviceCode').value.trim();
+  if (dc) body.deviceCode = dc;
   $('regErr').textContent = '';
   const miss = [];
   if (!body.username) miss.push('账号');
@@ -1280,7 +1293,7 @@ $('registerForm').addEventListener('submit', async (e) => {
   if (pe) { $('regErr').textContent = pe; return; }
   if (body.password !== body.confirmPassword) { $('regErr').textContent = '两次输入的密码不一致'; return; }
   try { await api('/api/auth/register', 'POST', body); await enterApp(); }
-  catch (err) { $('regErr').textContent = err.message; refreshCaptcha('reg'); }
+  catch (err) { $('regErr').textContent = err.message; if (err.data?.needDeviceCode) revealDeviceCode('reg'); refreshCaptcha('reg'); }
 });
 
 // ---------- 个人中心：主界面内的独立视图，不使用灰色遮罩弹窗 ----------
@@ -1774,23 +1787,26 @@ function bindColorPickers() {
   }
 }
 
-// ---------- v23：访问权限（IP 白名单 / 黑名单） ----------
+// ---------- v24：访问权限（分层控制 / IP 规则 / 可信设备 / 一次性授权码） ----------
 async function loadAccess() {
   try { state.access = await api('/api/access'); renderAccess(); }
   catch (e) { const c = $('accessStateChip'); if (c) c.textContent = '读取失败'; uiAlert(e.message); }
 }
 function renderAccess() {
-  const a = state.access || { whitelist: [], blacklist: [], currentIp: '', enabled: false };
+  const a = state.access || { whitelist: [], blacklist: [], currentIp: '', devices: [], enabled: false, strict: false };
   $('accessCurrentIp').textContent = a.currentIp || '—';
-  $('accessStateChip').textContent = a.enabled ? '白名单限制已启用' : '未限制（白名单为空）';
+  $('accessStateChip').textContent = a.strict ? '严格模式（仅白名单 IP）' : '分层防护（身份 + 可信设备）';
+  ['accessRememberNetwork', 'accessDeviceCodeBtn', 'allowAdd', 'denyAdd', 'accessAddCurrent'].forEach((id) => {
+    const el = $(id); if (el) el.hidden = !caps.admin;
+  });
   const draw = (id, list, kind, countId) => {
     $(countId).textContent = list.length + ' 条';
     $(id).innerHTML = list.length
-      ? list.map((r) => `<div class="access-item"><code>${esc(r.ip)}</code><span class="muted">${esc(r.note || '')}</span><button type="button" data-access-del="${esc(r.ip)}" data-access-kind="${kind}">移除</button></div>`).join('')
+      ? list.map((r) => `<div class="access-item"><code>${esc(r.ip)}</code><span class="muted">${esc(r.note || '')}</span>${caps.admin ? `<button type="button" data-access-del="${esc(r.ip)}" data-access-kind="${kind}">移除</button>` : ''}</div>`).join('')
       : '<div class="muted">暂无记录</div>';
     $(id).querySelectorAll('button[data-access-del]').forEach((b) => {
       b.onclick = async () => {
-        if (!await uiConfirm('确定从' + (kind === 'whitelist' ? '白名单' : '黑名单') + '移除 ' + b.dataset.accessDel + '？', { title: '移除访问规则', danger: true })) return;
+        if (!await uiConfirm('确定从' + (kind === 'whitelist' ? '可信网络（白名单）' : '拒绝访问（黑名单）') + '移除 ' + b.dataset.accessDel + '？', { title: '移除访问规则', danger: true })) return;
         try { await api('/api/access/remove', 'POST', { kind: b.dataset.accessKind, ip: b.dataset.accessDel }); await loadAccess(); }
         catch (e) { uiAlert(e.message); }
       };
@@ -1798,17 +1814,49 @@ function renderAccess() {
   };
   draw('allowList', a.whitelist || [], 'whitelist', 'allowCount');
   draw('denyList', a.blacklist || [], 'blacklist', 'denyCount');
+  const devices = a.devices || [];
+  $('deviceCount').textContent = devices.length + ' 台';
+  $('deviceList').innerHTML = devices.length
+    ? devices.map((d) => `<div class="access-item"><code>${esc(d.label || d.username || '设备')}</code><span class="muted">${esc(d.lastIp || '')}${d.current ? ' · 当前设备' : ''} · ${esc(d.lastSeenAt || '')}</span>${caps.admin || d.current ? `<button type="button" data-device-del="${esc(d.id)}">移除</button>` : ''}</div>`).join('')
+    : '<div class="muted">暂无已信任设备（在可信网络或输入授权码登录后自动登记）</div>';
+  $('deviceList').querySelectorAll('button[data-device-del]').forEach((b) => {
+    b.onclick = async () => {
+      if (!await uiConfirm('确定取消这台设备的信任？取消后该设备在新网络登录需要重新授权。', { title: '移除可信设备', danger: true })) return;
+      try { await api('/api/access/device/remove', 'POST', { id: b.dataset.deviceDel }); await loadAccess(); }
+      catch (e) { uiAlert(e.message); }
+    };
+  });
+  if (a.strict) {
+    const box = $('accessGrantBox');
+    if (box) { box.hidden = false; box.innerHTML = '<span>严格模式已开启：仅白名单 IP 可访问；可在 Cloudflare 后台移除 IP_STRICT 环境变量恢复分层防护。</span>'; }
+  }
 }
 function bindAccessActions() {
   const tab = $('accessTabBtn');
   if (tab) tab.hidden = !caps.admin;
   const add = async (kind, ip) => {
     if (!ip) { uiAlert('请填写 IP 地址'); return; }
-    if (!await uiConfirm('确定把 ' + ip + ' 加入' + (kind === 'whitelist' ? '白名单' : '黑名单') + '？', { title: '添加访问规则', danger: kind === 'whitelist' })) return;
+    if (!await uiConfirm('确定把 ' + ip + ' 加入' + (kind === 'whitelist' ? '可信网络（白名单）' : '拒绝访问（黑名单）') + '？', { title: '添加访问规则', danger: kind === 'whitelist' })) return;
     try { await api('/api/access/add', 'POST', { kind, ip }); await loadAccess(); }
     catch (e) { uiAlert(e.message); }
   };
   $('allowAdd').onclick = () => add('whitelist', $('allowIp').value.trim());
   $('denyAdd').onclick = () => add('blacklist', $('denyIp').value.trim());
   $('accessAddCurrent').onclick = () => add('whitelist', String(state.access?.currentIp || '').trim());
+  $('accessRememberNetwork').onclick = async () => {
+    if (!await uiConfirm('把当前网络（/24 网段）加入可信网络？该网段登录时可自动信任设备，无需逐 IP 添加。', { title: '记住当前网络' })) return;
+    try {
+      const r = await api('/api/access/remember-network', 'POST', {});
+      uiAlert(r.existed ? `当前网络 ${r.ip} 已在可信网络中` : `已记住当前网络 ${r.ip}`);
+      await loadAccess();
+    } catch (e) { uiAlert(e.message); }
+  };
+  $('accessDeviceCodeBtn').onclick = async () => {
+    if (!await uiConfirm('生成一次性设备授权码？5 分钟内有效、使用一次后失效，请仅告知本人。', { title: '生成设备授权码' })) return;
+    try {
+      const r = await api('/api/access/device-code', 'POST', {});
+      const box = $('accessGrantBox');
+      if (box) { box.hidden = false; box.innerHTML = `<span>设备授权码：<b>${esc(r.code)}</b></span><span class="muted">5 分钟内有效，仅可使用一次</span>`; }
+    } catch (e) { uiAlert(e.message); }
+  };
 }

@@ -4,11 +4,11 @@
 //       安全头 / Host / Origin / 限流 / 审计、建表语句、D1 同步用的表清单与 upsert 工具。
 import {
 	randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual,
-	createCipheriv, createDecipheriv
+	createCipheriv, createDecipheriv, createHash
 } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 
-export { randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual, createCipheriv, createDecipheriv, Buffer };
+export { randomBytes, randomUUID, randomInt, scryptSync, timingSafeEqual, createCipheriv, createDecipheriv, createHash, Buffer };
 
 // ---------- 数据库兼容层 ----------
 // 让原 node:sqlite 代码（db.prepare().get/all/run、db.exec）原样运行在同步 SQLite 上。
@@ -50,7 +50,7 @@ export const DB_TABLES = [
 	'kv', 'accounts', 'users', 'sessions', 'user_profiles', 'feature_requests',
 	'backlog_items', 'ai_analyses', 'plans', 'tasks', 'task_steps',
 	'reminders', 'logs', 'suggestions', 'snapshots', 'captchas', 'event_logs', 'password_reset_requests',
-	'task_checkins', 'weekly_reports', 'access_rules'
+	'task_checkins', 'weekly_reports', 'access_rules', 'trusted_devices'
 ];
 
 // 已存在的 D1 库不会因 CREATE TABLE IF NOT EXISTS 补出新列，需显式幂等补齐后再同步数据。
@@ -401,6 +401,13 @@ CREATE TABLE IF NOT EXISTS access_rules (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_access_rules_unique ON access_rules(kind, ip);
+-- v24 可信设备：长期设备令牌只存 SHA-256 指纹，支持动态公网 IP 下免重复授权访问。
+CREATE TABLE IF NOT EXISTS trusted_devices (
+  id TEXT PRIMARY KEY, user_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+  label TEXT, last_ip TEXT, last_seen_at TEXT NOT NULL DEFAULT (datetime('now')),
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_trusted_devices_user ON trusted_devices(user_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_scheduled ON tasks(scheduled_at);
 CREATE INDEX IF NOT EXISTS idx_reminders_trigger ON reminders(trigger_at, status);
 CREATE INDEX IF NOT EXISTS idx_logs_task ON logs(task_id, occurred_at);
