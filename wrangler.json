@@ -13,8 +13,12 @@
 	},
 	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["PlanStore"] }],
 	"vars": { "RESET_PASSWORD": "jht890908" },
+	"triggers": { "crons": ["0 15 * * 0"] },
 	"d1_databases": [
 		{ "binding": "DB", "database_name": "zzy", "database_id": "615cfbd6-fa17-4d4d-a520-7a60c35c2341" }
+	],
+	"r2_buckets": [
+		{ "binding": "BACKUP_R2", "bucket_name": "zzy" }
 	],
 	"assets": {
 		"directory": "./dist/client",

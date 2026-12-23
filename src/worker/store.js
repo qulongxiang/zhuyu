@@ -1082,6 +1082,44 @@ function listBackups(uid) {
   return db.prepare('SELECT name, created_at, payload FROM snapshots WHERE user_id = ? ORDER BY created_at DESC, name DESC').all(uid)
     .map((r) => ({ name: r.name, size: String(r.payload || '').length, createdAt: r.created_at }));
 }
+// v25 每周自动备份：由 Worker cron（北京时间每周日 23:00）直接调用 DO 方法触发，
+// 全量快照写入 R2 对象存储 zzy 的 weekly/ 前缀，只保留最新 10 次；本地 snapshots 仍按账号保留 10 份。
+async function weeklyBackup() {
+  await ensureD1();
+  const users = db.prepare('SELECT id, username FROM users').all();
+  const all = {};
+  for (const u of users) {
+    try { runBackup(u.id); } catch (e) { console.error('[周备份本地快照失败]', String(e)); }
+    try { all[String(u.username || u.id)] = snapshotTables(u.id); } catch (e) { console.error('[周备份取数失败]', String(e)); }
+  }
+  let r2Ok = false, kept = 0, removed = 0;
+  try {
+    const r2 = env.BACKUP_R2 || null;
+    if (r2) {
+      await r2.put(`weekly/weekly-${stamp()}.db`, vault.enc(JSON.stringify(all)),
+        { customMetadata: { createdAt: nowISO(), kind: 'weekly' } });
+      const list = await r2.list({ prefix: 'weekly/' });
+      const objs = (list.objects || []).slice().sort((a, b) => String(b.key).localeCompare(String(a.key)));
+      for (const o of objs.slice(KEEP_BACKUPS)) { await r2.delete(o.key); removed++; }
+      kept = Math.min(objs.length, KEEP_BACKUPS);
+      r2Ok = true;
+    }
+  } catch (e) { console.error('[R2 周备份失败]', String(e)); }
+  db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('last_weekly_backup', ?)").run(nowISO());
+  db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('weekly_r2', ?)").run(r2Ok ? '1' : '0');
+  db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('weekly_r2_kept', ?)").run(String(kept));
+  db.prepare("INSERT OR REPLACE INTO kv (k, v) VALUES ('weekly_r2_removed', ?)").run(String(removed));
+  if (d1()) await flushD1(db.takeWrites()); else db.clearWrites();
+  return { ok: true, users: users.length, r2: r2Ok, kept, removed };
+}
+function backupConfig() {
+  const kvget = (k) => db.prepare('SELECT v FROM kv WHERE k = ?').get(k)?.v || '';
+  return {
+    schedule: '每周日 23:00（北京时间）', bucket: 'zzy', keep: KEEP_BACKUPS,
+    r2: !!env.BACKUP_R2, lastWeeklyBackup: kvget('last_weekly_backup') || null,
+    weeklyR2: kvget('weekly_r2') === '1', kept: Number(kvget('weekly_r2_kept')) || 0
+  };
+}
 function scheduleBackup() { dirty = true; }
 // 写操作后自动快照：距上次快照满 60 秒才真正落一份，避免每次写都全量序列化。
 function maybeAutoBackup(uid) {
@@ -1172,6 +1210,7 @@ function restoreBackupFile(name, uid) {
 
 // 运维清理接口由部署密钥强鉴权，不依赖登录会话（避免为清理测试数据反而创建测试账号）。
 const PUBLIC_API = new Set(['/api/auth/state', '/api/captcha', '/api/auth/register', '/api/auth/login', '/api/auth/reset-request', '/api/admin/cleanup-test-accounts']);
+const SECURITY_API = /^\/api\/(?:status|backups|backup(?:\/weekly)?|backup-config|restore|export|import|access(?:\/|$)|d1\/status)/;
 
 async function handle(req, res) {
   const ip = normalizeIp(req.socket?.remoteAddress);
@@ -1337,6 +1376,11 @@ async function handle(req, res) {
   if (session) setAuditContext({ userId: session.userId, username: usernameOf(session.userId) });
   if (p.startsWith('/api/') && !PUBLIC_API.has(p)) {
     if (!session) return send(res, 401, { error: '请先登录', needLogin: true });
+  }
+  // v25 数据安全：整个模块（含访问权限、备份、导出导入、R2 周备份）仅超级账号可查看/编辑，
+  // 管理员与普通账号一律 403，避免只靠前端隐藏被接口绕过。
+  if (p.startsWith('/api/') && SECURITY_API.test(p) && !isSuper(session?.userId)) {
+    return send(res, 403, { error: '只有超级账号可以使用数据安全功能' });
   }
 
   if (method === 'POST' && p === '/api/auth/logout') {
@@ -2164,6 +2208,12 @@ async function handle(req, res) {
   }
 
   if (method === 'GET' && p === '/api/backups') return send(res, 200, listBackups(uid));
+  if (method === 'GET' && p === '/api/backup-config') return send(res, 200, backupConfig());
+  // 手动触发一次周备份（超级账号），用于验证 R2 通道与保留策略，不会打乱 cron 计划
+  if (method === 'POST' && p === '/api/backup/weekly') {
+    try { return send(res, 200, await weeklyBackup()); }
+    catch (err) { return send(res, 500, { error: publicError(err, '周备份失败，请稍后重试') }); }
+  }
   if (method === 'POST' && p === '/api/backup') {
     try { return send(res, 200, { ok: true, name: runBackup(uid) }); }
     catch (err) { return send(res, 500, { error: publicError(err, '备份失败，请稍后重试') }); }
@@ -2316,7 +2366,7 @@ const SKIP_AUTO_LOG = /^\/api\/(auth\/|captcha|logs\/events|ai\/status|d1\/statu
     return res.toResponse();
   }
 
-  return { handleRequest };
+  return { handleRequest, weeklyBackup };
 }
 
 export class PlanStore extends DurableObject {
@@ -2325,4 +2375,6 @@ export class PlanStore extends DurableObject {
     this.store = createStore(ctx, env);
   }
   async fetch(request) { return this.store.handleRequest(request); }
+  // cron 直接调 DO 方法，不经过公网 /api/*，外部无法伪造触发
+  async weeklyBackup() { return this.store.weeklyBackup(); }
 }

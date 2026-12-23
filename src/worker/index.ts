@@ -1,8 +1,10 @@
 // 【模块：Worker 入口】Hono 把所有 /api/* 请求转发给唯一的 PlanStore Durable Object，
 // 并把可信的 Host / Origin / 客户端 IP 写入内部头，供后端做安全校验。
+// cron（每周日 15:00 UTC = 北京 23:00）直接调用 DO 的 weeklyBackup() 写入 R2 zzy。
 import { Hono } from "hono";
 
 type PlanEnv = { PLAN_DO: DurableObjectNamespace };
+type WeeklyBackupStub = { weeklyBackup(): Promise<unknown> };
 
 const app = new Hono<{ Bindings: PlanEnv }>();
 
@@ -20,4 +22,10 @@ app.all("/api/*", (c) => {
 });
 
 export { PlanStore } from "./store.js";
-export default app;
+export default {
+	fetch: (request: Request, env: PlanEnv, ctx: ExecutionContext) => app.fetch(request, env, ctx),
+	async scheduled(_controller: ScheduledController, env: PlanEnv, _ctx: ExecutionContext) {
+		const stub = env.PLAN_DO.get(env.PLAN_DO.idFromName("plan-store")) as unknown as WeeklyBackupStub;
+		await stub.weeklyBackup();
+	}
+};

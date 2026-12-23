@@ -143,6 +143,17 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 - **应急开关**：`IP_ACCESS_OFF=1` 临时关闭全部门禁；`IP_STRICT=1` 恢复 v23 严格白名单模式；`DEFAULT_IP_WHITELIST` 覆盖预置网络，403 仍回传当前 IP 与原因。
 - **版本与验收**：资源 `?v=24` / `plan-timer-v24`；CSP 双 sha256 保持 v22 值。本地 API 冒烟 21/21、v23 专项 17/17、v24 分层专项 13/13、Chrome CDP 63/63，`tsc --noEmit` 与 `vite build` 均通过，验收测试账号与设备、授权码全部自删。
 
+### v25：配色整框、执行台横表、周备份到 R2、数据安全收紧、看板融合
+
+- **配色整条信息框 + 淡化色值**：6 个语义色改为柔和浅色 token（`--tone-*` / `--tone-*-bg` / `--tone-*-line`），`:is(.item, .exec-task, .today-row, .exec-done-row)[class*="tone-"]` 给整条信息框着浅色背景 + 同色边框 + 左侧色条，色块选择器与色点同步淡化；未选择仍为「无配色」。
+- **执行台已执行横向列表**：`applyExecTab()` 切到已执行页时给 `#execTaskList` 加 `done-view`（`display:block`），每行 `.exec-done-row` 为多列横向网格；`#execSection .exec-grid`（倒计时 + 执行汇总）在已执行页隐藏、未执行页显示；`pagerUI('exec')` 加 `pager-above` 把虚线改到分页条下方，翻页信息位于虚线上方。
+- **首屏顺序**：`week-block`（近 7 天完成情况）移到 `today-block`（待处理列表）上方。
+- **每周日 23:00 备份到 R2**：`wrangler.json` 增加 `triggers.crons = ["0 15 * * 0"]`（北京时间周日 23:00）与 `r2_buckets` 绑定 `BACKUP_R2` → `zzy`；`scheduled()` 直接调 DO 的 `weeklyBackup()`（不经公网 API），全量快照加密写入 `weekly/` 前缀并只保留最新 10 次，元数据记入 `kv`；`GET /api/backup-config` 与 `POST /api/backup/weekly` 供超级账号查看配置 / 手动验证通道。
+- **数据安全仅超级账号**：`SECURITY_API` 正则覆盖 status / backups / backup / restore / export / import / access / d1 等接口，`isSuper()` 校验在会话门禁之后统一 403；前端 `caps.super` 控制 `securitySection`、访问权限菜单与按钮显隐，管理员 / 普通账号连查看都不允许。
+- **进度看板融合进计划模块**：移除 `goalBoardSection`、`renderGoalBoard()`、`goalSort` 与对应分页；`renderPlans()` 按 `state.goals` 直接输出 `.plan-goal`（完成率进度条、连续打卡、预计完成、打卡次数 / 分钟、提前拖后）与「调整截止日」按钮（`uiPrompt` → `POST /api/plans/:id/meta`），功能不再重复。
+- **测试数据杜绝**：沿用 v24.1 的 DO → D1 持久化写日志（删除 / 更新按序重放，不再被 `INSERT OR IGNORE` 回补复活）与全表清理接口（账号、审计日志、IP 规则、信任设备，支持 `dryRun` / `selfCheck`），本轮所有验收脚本结束自删临时账号并做线上残留复核。
+- **版本与验收**：资源 `?v=25` / `plan-timer-v25`，CSP 双 sha256 保持 v22 值；`tsc --noEmit` 与 `vite build` 通过，本地 API 冒烟 21/21、Chrome CDP 71/71。
+
 ### 账号、权限与协作模块
 
 - **注册 / 登录**：默认登录页；点「注册账号」切到注册页，此时登录按钮消失。注册需账号（2–40 位中文 / 字母 / 数字 / 下划线）、昵称（1–24 位、禁特殊符号）、密码（8–128 位、须含字母和数字、无空格）、确认密码与验证码，前后端双重格式校验，重名返回 409，成功后自动登录。
