@@ -17,8 +17,8 @@ const SESSION_DAYS = 7;
 const DEVICE_COOKIE = 'pt_device';
 const DEVICE_DAYS = 365;
 const DEVICE_CODE_TTL_MS = 5 * 60 * 1000;
-// 会话空闲上限：20 分钟无任何操作即失效，必须重新输入验证码并点击登录，不允许静默自动登录。
-const SESSION_IDLE_MS = 20 * 60 * 1000;
+// 会话空闲上限：5 小时无任何操作即失效，必须重新输入验证码并点击登录，不允许静默自动登录。
+const SESSION_IDLE_MS = 5 * 60 * 60 * 1000;
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 // 北京时间日期（UTC+8 固定偏移，无夏令时），用于计划截止时间的兜底值。
 const cnDay = () => new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
@@ -374,7 +374,7 @@ function sessionFromReq(req) {
   if (!token || token.length > 128) return null;
   const row = db.prepare('SELECT user_id, expires_at, last_seen_at FROM sessions WHERE token = ?').get(token);
   if (!row || Date.parse(row.expires_at) < Date.now()) return null;
-  // 空闲 20 分钟即删除服务端会话：再次访问只能是登录页，且必须手输验证码 + 点击登录。
+  // 空闲 5 小时即删除服务端会话：再次访问只能是登录页，且必须手输验证码 + 点击登录。
   const seen = Date.parse(row.last_seen_at || '');
   if (!Number.isFinite(seen) || Date.now() - seen > SESSION_IDLE_MS) {
     db.prepare('DELETE FROM sessions WHERE token = ?').run(token);

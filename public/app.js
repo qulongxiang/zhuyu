@@ -106,8 +106,8 @@ async function api(path, method = 'GET', body, timeoutMs = 30000) {
     if (apiPending === 0) clearBusy();
   }
 }
-// 20 分钟无任何操作：主动退出并回到登录页，与服务端会话空闲上限一致
-const IDLE_LIMIT_MS = 20 * 60 * 1000;
+// 5 小时无任何操作：主动退出并回到登录页，与服务端会话空闲上限一致
+const IDLE_LIMIT_MS = 5 * 60 * 60 * 1000;
 let lastActiveAt = Date.now();
 ['pointerdown', 'keydown', 'input', 'scroll', 'wheel'].forEach((ev) =>
   document.addEventListener(ev, () => { lastActiveAt = Date.now(); }, { passive: true }));
@@ -115,7 +115,7 @@ setInterval(() => {
   if ($('appMain').hidden || Date.now() - lastActiveAt < IDLE_LIMIT_MS) return;
   lastActiveAt = Date.now();
   api('/api/auth/logout', 'POST', {}).catch(() => {});
-  showAuth('已 20 分钟未操作，请重新登录');
+  showAuth('已 5 小时未操作，请重新登录');
 }, 15000);
 // 写操作按钮：立即禁用并显示进行中，杜绝等待期重复点击造成重复提交
 async function withLoading(btn, label, fn) {
