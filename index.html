@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=26" />
+  <link rel="stylesheet" href="/styles.css?v=27" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -243,7 +243,7 @@
       <div class="panel-head">
         <div class="panel-heading"><i class="panel-bar"></i><div><h2>计划</h2><span class="panel-caption">完成率 · 连续打卡 · 预计完成 · 打卡次数与时长</span></div></div>
         <div class="head-tools">
-          <select id="planSort" class="mini-select"><option value="due">按截止时间</option><option value="priority">按优先级</option><option value="time">最新添加</option></select>
+          <select id="planSort" class="mini-select"><option value="priority" selected>按优先级</option><option value="due">按截止时间</option><option value="time">最新添加</option></select>
           <button id="addPlanBtn" class="btn-add" aria-expanded="false">+ 新建计划</button>
         </div>
       </div>
@@ -283,9 +283,9 @@
 
     <section class="panel" id="taskSection" data-group="goal">
       <div class="panel-head">
-        <div class="panel-heading"><i class="panel-bar"></i><div><h2>任务</h2><span class="panel-caption">按截止日排进今日清单，可拆分步完成</span></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>任务</h2><span class="panel-caption">默认按优先级排序，按截止日排进今日清单</span></div></div>
         <div class="head-tools">
-          <select id="taskSort" class="mini-select"><option value="due">按截止时间</option><option value="priority">按优先级</option><option value="time">最新添加</option></select>
+          <select id="taskSort" class="mini-select"><option value="priority" selected>按优先级</option><option value="due">按截止时间</option><option value="time">最新添加</option></select>
           <button id="addTaskBtn" class="btn-add" aria-expanded="false">+ 新建任务</button>
         </div>
       </div>
@@ -304,10 +304,6 @@
             <button type="button" class="swatch c-slate" data-color="slate" title="石板"><i></i></button>
           </div><input type="hidden" id="taskColor" value="" /></div>
           <label class="field field-full"><span>截止日</span><input id="taskDue" type="date" /></label>
-          <div class="field field-full" id="stepsField">
-            <button type="button" id="toggleSteps" class="btn-ghost small" aria-expanded="false">分步完成</button>
-            <div id="stepsBox" hidden><div id="stepsInputs"></div><button type="button" id="addStepBtn" class="btn-ghost small">再加一步</button></div>
-          </div>
         </div>
         <div class="form-actions"><button type="submit" class="primary">保存任务</button><button type="button" class="ghost" data-close-form="taskForm">取消</button></div>
       </form>
@@ -518,6 +514,6 @@
 
   </main>
 
-  <script src="/app.js?v=26"></script>
+  <script src="/app.js?v=27"></script>
 </body>
 </html>

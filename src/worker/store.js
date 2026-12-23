@@ -390,8 +390,9 @@ function setCookie(res, token) {
 function clearCookie(res) {
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
 }
-// 启动时清理过期会话，避免 session 表无限增长
+// 启动时清理过期会话与历史重复设备记录，避免列表重复显示同一设备
 db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(nowISO());
+dedupeTrustedDevices();
 function accountByUsername(username) {
   return db.prepare('SELECT * FROM accounts WHERE username = ?').get(String(username || '').trim());
 }
@@ -526,18 +527,51 @@ function trustedDeviceOf(uid, token) {
 function isTrustedDevice(uid, req) {
   return !!trustedDeviceOf(uid, deviceTokenFromReq(req));
 }
+// 同一设备只保留一条信任记录：有标签按 user + label 合并，历史无标签按 user + last_ip 合并。
+// 合并时若当前设备 Cookie 落在被删行上，将其 token_hash 转移到保留行，避免误踢当前设备。
+function dedupeTrustedDevices(curToken = '') {
+  try {
+    const rows = db.prepare('SELECT id, user_id, token_hash, label, last_ip, last_seen_at FROM trusted_devices ORDER BY last_seen_at DESC, rowid DESC').all();
+    const keep = new Map(), curHash = curToken ? deviceHash(curToken) : '';
+    for (const r of rows) {
+      const label = String(r.label || '').trim();
+      const key = `${r.user_id}|${label ? `L:${label}` : `IP:${r.last_ip || ''}`}`;
+      if (!keep.has(key)) { keep.set(key, r); continue; }
+      const main = keep.get(key);
+      if (curHash && r.token_hash === curHash) {
+        db.prepare('UPDATE trusted_devices SET token_hash = ?, last_ip = ?, last_seen_at = ? WHERE id = ?')
+          .run(curHash, r.last_ip || main.last_ip, r.last_seen_at || main.last_seen_at, main.id);
+      }
+      db.prepare('DELETE FROM trusted_devices WHERE id = ?').run(r.id);
+    }
+  } catch {}
+}
 function trustDevice(uid, res, req, ip, label) {
   const oldToken = deviceTokenFromReq(req);
   const existing = trustedDeviceOf(uid, oldToken);
+  const normIp = normalizeIp(ip);
+  const cleanLabel = String(label || '').slice(0, 40) || null;
   if (existing && oldToken) {
-    db.prepare('UPDATE trusted_devices SET last_ip = ?, last_seen_at = ? WHERE id = ?').run(normalizeIp(ip), nowISO(), existing.id);
+    db.prepare('UPDATE trusted_devices SET last_ip = ?, last_seen_at = ?, label = COALESCE(?, label) WHERE id = ?')
+      .run(normIp, nowISO(), cleanLabel, existing.id);
     setDeviceCookie(res, oldToken);
     return existing.id;
   }
+  dedupeTrustedDevices(oldToken);
+  // 同一设备重复登录（Cookie 丢失 / 换网络）只更新既有记录，不再插入新行
+  const same = cleanLabel
+    ? db.prepare('SELECT * FROM trusted_devices WHERE user_id = ? AND label = ? ORDER BY last_seen_at DESC, rowid DESC LIMIT 1').get(uid, cleanLabel)
+    : db.prepare("SELECT * FROM trusted_devices WHERE user_id = ? AND (label IS NULL OR label = '') AND last_ip = ? ORDER BY last_seen_at DESC, rowid DESC LIMIT 1").get(uid, normIp);
   const token = Buffer.from(randomBytes(32)).toString('base64url');
+  if (same) {
+    db.prepare('UPDATE trusted_devices SET token_hash = ?, label = COALESCE(?, label), last_ip = ?, last_seen_at = ? WHERE id = ?')
+      .run(deviceHash(token), cleanLabel, normIp, nowISO(), same.id);
+    setDeviceCookie(res, token);
+    return same.id;
+  }
   const id = randomUUID();
   db.prepare('INSERT INTO trusted_devices (id, user_id, token_hash, label, last_ip, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-    .run(id, uid, deviceHash(token), String(label || '').slice(0, 40) || null, normalizeIp(ip), nowISO(), nowISO());
+    .run(id, uid, deviceHash(token), cleanLabel, normIp, nowISO(), nowISO());
   setDeviceCookie(res, token);
   return id;
 }
@@ -952,7 +986,7 @@ function todayCardsFor(uid, plans, tasks, rows, today) {
     const overdue = Math.max(0, -gap);
     const plan = plans.find((p) => p.id === t.plan_id);
     const card = {
-      taskId: t.id, title: t.title, due, overdue, priority: t.priority, color: t.color || 'teal',
+      taskId: t.id, title: t.title, due, overdue, priority: t.priority, color: t.color || '',
       planId: t.plan_id || '', planTitle: plan ? plan.title : '独立任务',
       pinned: yesterdayMissed,
       tone: yesterdayMissed ? (restAvailable ? 'rest' : 'roll') : (overdue > 0 ? 'overdue' : 'normal'),
@@ -1015,10 +1049,6 @@ function bootstrap(uid) {
   });
   const standaloneTasks = db.prepare("SELECT * FROM tasks WHERE user_id = ? AND (plan_id IS NULL OR plan_id = '' OR plan_id LIKE 'inbox-%') ORDER BY sort_order, created_at")
     .all(uid).map((t) => decRow('tasks', t));
-  const steps = {};
-  for (const row of db.prepare('SELECT task_id, step_no, content FROM task_steps ORDER BY step_no').all()) {
-    (steps[row.task_id] ||= []).push({ no: row.step_no, content: vault.dec(row.content) });
-  }
   const uname = usernameOf(uid);
   const prof = profileOf(uid);
   // v20 闭环：打卡流水、目标看板、今日清单、周报，统一在 bootstrap 一次算好，前端只做渲染。
@@ -1028,7 +1058,7 @@ function bootstrap(uid) {
   const goals = withTasks.map((p) => planGoalStats(p, p.tasks || [], rows, today));
   const todayCards = todayCardsFor(uid, withTasks, allTasks, rows, today);
   return {
-    user, plans: withTasks, standaloneTasks, steps,
+    user, plans: withTasks, standaloneTasks,
     goals, todayCards, soonCards: todayCards.soon || [], checkins: rows.filter((r) => r.day >= dayAdd(today, -60)),
     weekly: weeklyData(uid, today, rows), today,
     suggestions: suggestionsFor(uid), backlog: listBacklog(uid),
@@ -1519,7 +1549,7 @@ async function handle(req, res) {
     scheduleBackup('task-adjust');
     return send(res, 200, getTask(id));
   }
-  // 编辑任务：名称 / 优先级 / 配色 / 截止日 / 预估时长，均为可选增量更新
+  // 编辑任务：名称 / 优先级 / 配色 / 截止日 / 所属计划 / 预估时长，均为可选增量更新
   const taskMetaMatch = p.match(/^\/api\/tasks\/([^/]+)\/meta$/);
   if (method === 'POST' && taskMetaMatch) {
     const id = taskMetaMatch[1];
@@ -1529,13 +1559,23 @@ async function handle(req, res) {
     const title = String(b.title ?? '').trim();
     const dueDay = /^\d{4}-\d{2}-\d{2}$/.test(String(b.dueDate || '')) ? String(b.dueDate).slice(0, 10) : '';
     const minutes = Number(b.estimateMinutes);
-    db.prepare(`UPDATE tasks SET title = ?, priority = ?, color = ?, due_at = ?, adjusted_due_at = ?, estimate_minutes = ? WHERE id = ?`)
+    let nextPlanId = t.plan_id;
+    if (b.planId !== undefined) {
+      const targetPlan = String(b.planId || '').trim();
+      if (targetPlan) {
+        const owned = db.prepare('SELECT id FROM plans WHERE id = ? AND user_id = ?').get(targetPlan, uid);
+        if (!owned) return send(res, 400, { error: '所属计划不存在' });
+        nextPlanId = targetPlan;
+      } else nextPlanId = ensureInbox(uid);
+    }
+    db.prepare(`UPDATE tasks SET title = ?, priority = ?, color = ?, due_at = ?, adjusted_due_at = ?, estimate_minutes = ?, plan_id = ? WHERE id = ?`)
       .run(title ? vault.enc(title.slice(0, 200)) : t.title,
         ['high', 'normal', 'low'].includes(b.priority) ? b.priority : t.priority,
         b.color === undefined ? (t.color || '') : colorOf(b.color, t.color || ''),
         dueDay ? dueIsoOf(dueDay) : (t.due_at || null),
         dueDay ? dueIsoOf(dueDay) : (t.adjusted_due_at || t.due_at || null),
-        Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : t.estimate_minutes, id);
+        Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : t.estimate_minutes,
+        nextPlanId, id);
     scheduleBackup('task-meta');
     return send(res, 200, { ok: true });
   }
@@ -1660,6 +1700,7 @@ async function handle(req, res) {
     let devices = [];
     if (isAdmin(uid)) {
       try {
+        dedupeTrustedDevices(cur);
         devices = db.prepare('SELECT d.*, u.username FROM trusted_devices d LEFT JOIN users u ON u.id = d.user_id ORDER BY d.last_seen_at DESC, d.rowid DESC').all()
           .map((r) => ({ id: r.id, label: r.label || '', username: r.username || '', lastIp: r.last_ip || '', lastSeenAt: r.last_seen_at, createdAt: r.created_at, current: !!cur && r.token_hash === deviceHash(cur) }));
       } catch {}
@@ -1895,13 +1936,6 @@ async function handle(req, res) {
     return send(res, 200, { ok: true });
   }
 
-  if (method === 'GET' && p.startsWith('/api/tasks/') && p.endsWith('/steps')) {
-    const id = p.split('/')[3];
-    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
-    return send(res, 200, db.prepare('SELECT step_no, content FROM task_steps WHERE task_id = ? ORDER BY step_no').all(id)
-      .map((r) => ({ no: r.step_no, content: vault.dec(r.content) })));
-  }
-
   if (method === 'POST' && p === '/api/plans') {
     const b = await readBody(req);
     // 计划用时间段：start_at = 开始时间，target_date = 截止时间（兼容旧数据里的 YYYY-MM-DD 日期）。
@@ -1944,20 +1978,14 @@ async function handle(req, res) {
       if (!plan) return send(res, 400, { error: '所属计划不存在' });
     }
     const storedPlanId = planId || ensureInbox(uid);
-    const steps = Array.isArray(b.steps) ? b.steps.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 20) : [];
-    const firstStep = steps[0] || String(b.firstStep || '').trim();
     const id = randomUUID();
     const due = b.dueAt ? new Date(b.dueAt).toISOString() : null;
     const scheduled = b.scheduledAt ? new Date(b.scheduledAt).toISOString() : due;
     const estimate = Number(b.estimateMinutes) || 25;
     const nextOrder = Number(db.prepare('SELECT COALESCE(MAX(sort_order), 0) AS m FROM tasks WHERE user_id = ?').get(uid).m) + 1;
     db.prepare('INSERT INTO tasks (id, plan_id, user_id, parent_task_id, source_backlog_id, title, first_step, priority, estimate_minutes, scheduled_at, due_at, adjusted_due_at, sort_order, color) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .run(id, storedPlanId, uid, b.parentTaskId || null, b.sourceBacklogId || null, vault.enc(b.title || '未命名任务'), firstStep ? vault.enc(firstStep) : null, priorityOf(b.priority), estimate, scheduled, due, due, nextOrder,
+      .run(id, storedPlanId, uid, b.parentTaskId || null, b.sourceBacklogId || null, vault.enc(b.title || '未命名任务'), null, priorityOf(b.priority), estimate, scheduled, due, due, nextOrder,
         colorOf(b.color, ''));
-    if (steps.length) {
-      const st = db.prepare('INSERT INTO task_steps (id, task_id, step_no, content) VALUES (?, ?, ?, ?)');
-      steps.forEach((s, i) => st.run(randomUUID(), id, i + 1, vault.enc(s)));
-    }
     createReminders({ id, due_at: due });
     logEvent(id, 'created', null, { estimate_minutes: estimate });
     scheduleBackup('task');

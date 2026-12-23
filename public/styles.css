@@ -356,12 +356,6 @@ main > .section-divider { grid-column: 1 / -1; display: flex; align-items: cente
   .pool-form-main { grid-template-columns: repeat(2, 1fr); }
   .pool-analysis-grid { grid-template-columns: 1fr; }
 }
-#stepsInputs { display: grid; gap: 8px; margin: 10px 0; }
-.step-input { display: flex; gap: 8px; align-items: center; }
-.step-input span { font-family: var(--font-mono); font-size: var(--t-2); color: var(--accent); flex: 0 0 26px; }
-.step-input button { min-height: 44px; padding: 4px 12px; border: 1px solid var(--line-strong); background: var(--surface); border-radius: var(--r-sm); font-size: var(--t-2); }
-.step-input button:hover { color: var(--danger); border-color: var(--danger); }
-
 /* ---------- 卡片 / 提醒 ---------- */
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; }
 .card { border: 1px solid var(--line); border-radius: var(--r-md); background: var(--surface-2); padding: 16px 18px; transition: box-shadow var(--dur-fast) ease, transform var(--dur-fast) var(--ease); }
@@ -696,6 +690,10 @@ main { gap: 26px; }
 .today-row.roll:hover { background: #fbe9e6; }
 .today-row.pinned { box-shadow: inset 3px 0 0 #d8a542; }
 .today-row.roll.pinned { box-shadow: inset 3px 0 0 var(--danger); }
+/* 今天要处理整条信息框配色与任务列表保持一致（创建时所选配色优先） */
+.today-row[class*="tone-"], .today-row[class*="tone-"]:hover {
+  background: var(--tone-bg); border-color: var(--tone-line); border-left: 3px solid var(--tone-ink);
+}
 .pin-tag { font-size: 11px !important; font-weight: 700; color: #8a5d10; background: #fbf0d6;
   border-radius: var(--r-pill); padding: 2px 8px; }
 .today-row.roll .pin-tag { color: var(--danger); background: #f9ded9; }

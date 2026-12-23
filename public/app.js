@@ -38,7 +38,7 @@ const toneClass = (v) => COLOR_KEYS.has(v) ? `tone-${v}` : '';
 const colorDot = (v) => COLOR_KEYS.has(v) ? `<span class="color-dot c-${esc(v)}"></span>` : '';
 const localDay = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 
-let state = { plans: [], standaloneTasks: [], steps: {}, suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [], access: null };
+let state = { plans: [], standaloneTasks: [], suggestions: [], backlog: [], account: {}, reminders: [], users: [], requests: [], resetRequests: [], access: null };
 let caps = { requests: false, admin: false, logs: false, resetReq: false, super: false };
 let currentTaskId = null;
 let summaryCache = {};
@@ -138,7 +138,7 @@ const statusName = { todo: '待开始', doing: '执行中', done: '已完成', s
 const priorityName = { high: '高', normal: '普通', low: '低' };
 const priorityRank = { high: 0, normal: 1, low: 2 };
 const backlogMap = () => Object.fromEntries((state.backlog || []).map((b) => [b.id, b.title]));
-// 默认「最新时间」；「自定义顺序」保留移动排序的结果，「按优先级」按优先级分组
+// 默认「按优先级」；同优先级内按截止时间由近到远，未设截止日排最后
 // 按截止时间：越接近当前时间（含已逾期）越排在上面；无截止日的排最后，避免抖动用 id 兜底。
 const byDueDate = (arr) => [...arr].sort((a, b) => {
   const da = dateOnly(a.target_date || a.due_at || a.adjusted_due_at || '');
@@ -148,7 +148,7 @@ const byDueDate = (arr) => [...arr].sort((a, b) => {
   return (na - nb) || (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1) || String(a.id).localeCompare(String(b.id));
 });
 const sortByChoice = (arr, choice) => choice === 'priority'
-  ? [...arr].sort((a, b) => (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1))
+  ? byDueDate(arr).sort((a, b) => (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1))
   : choice === 'due' ? byDueDate(arr) : byRecent(arr);
 
 function focusSec(t) {
@@ -396,7 +396,7 @@ function todayRowHtml(c, i, pg, maxDay, minDay) {
   const gap = Math.round((Date.parse(c.due + 'T00:00:00Z') - Date.parse(maxDay + 'T00:00:00Z')) / 86400000);
   const dday = c.overdue > 0 ? `逾期 ${c.overdue} 天` : gap === 0 ? '今天截止' : `还有 ${gap} 天`;
   const unit = c.goalUnit || '件';
-  return `<div class="today-row ${tone} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
+  return `<div class="today-row ${tone} ${toneClass(c.color)} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
       <span class="today-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
       <div class="today-main">
         <div class="today-title">${colorDot(c.color)}${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? '<span class="pin-tag">已置顶</span>' : ''}</div>
@@ -756,7 +756,6 @@ function renderTaskList() {
     const plan = planOf(t.plan_id);
     const planInfo = plan ? `所属计划：<b>${esc(plan.title)}</b>` : '独立任务（无所属计划）';
     const source = t.source_backlog_id && bm[t.source_backlog_id] ? ` · 预备：${esc(bm[t.source_backlog_id])}` : '';
-    const steps = state.steps?.[t.id] || [];
     const canDelete = t.status === 'todo' && !t.run_started_at;
     const canFinish = !voided && t.status !== 'done';
     const acts = voided ? ''
@@ -766,7 +765,6 @@ function renderTaskList() {
     return `<div class="item ${voided ? 'voided' : ''} ${t.status === 'done' ? 'done' : ''} ${toneClass(t.color)}" data-id="${esc(t.id)}">
       <div class="item-title">${colorDot(t.color)}${priorityTag(t.priority)}<span>${esc(t.title)}</span>${voided ? '<span class="void-tag">已作废</span>' : ''}${makeupTag(t.id, mk)}</div>
       <div class="item-meta"><span>${statusName[t.status] || t.status}</span><span>${planInfo}</span><span>预估 <b>${t.estimate_minutes}</b> 分钟</span>${t.due_at ? `<span>截止 ${esc(dateOnly(t.due_at))}</span>` : ''}${t.status === 'done' ? `<span>专注 ${fmtDur(t.actual_focus_sec || 0)}</span>` : ''}${source ? `<span>${source}</span>` : ''}</div>
-      ${steps.length ? `<div class="item-meta"><span>步骤：${steps.map((s) => esc(s.content)).join(' → ')}</span></div>` : t.first_step ? `<div class="item-meta"><span>第一步：${esc(t.first_step)}</span></div>` : ''}
       ${itemActions(t.id, 'tasks', voided, acts)}
     </div>`;
   }).join('') || `<div class="muted">${tab === 'voided' ? '还没有已作废的任务' : tab === 'done' ? '还没有已完成的任务' : '还没有任务'}</div>`;
@@ -1253,6 +1251,15 @@ $('forgotSubmit').onclick = async () => {
 const USER_RE = /^[\u4e00-\u9fa5A-Za-z0-9_]{2,40}$/;
 const pwdErr = (p) => p.length < 8 || p.length > 128 || /\s/.test(p) ? '密码需为 8–128 位且不含空格'
   : !/[A-Za-z]/.test(p) || !/[0-9]/.test(p) ? '密码需同时包含字母和数字' : '';
+// 设备标签：同一设备同一浏览器保持稳定，供后端按设备去重，避免列表重复显示
+const deviceLabelOf = () => {
+  const ua = navigator.userAgent || '';
+  const os = /Windows/i.test(ua) ? 'Windows' : /iPhone|iPad|Mac OS X/i.test(ua) ? 'Apple'
+    : /Android/i.test(ua) ? 'Android' : /Linux/i.test(ua) ? 'Linux' : '设备';
+  const br = /Edg\//i.test(ua) ? 'Edge' : /OPR\//i.test(ua) ? 'Opera' : /Chrome\//i.test(ua) ? 'Chrome'
+    : /Firefox\//i.test(ua) ? 'Firefox' : /MicroMessenger/i.test(ua) ? '微信' : /Safari\//i.test(ua) ? 'Safari' : '浏览器';
+  return `${os} · ${br}`;
+};
 // v24：新设备 + 陌生网络登录时展示一次性设备授权码输入框
 function revealDeviceCode(which) {
   const wrap = $(which === 'auth' ? 'authDeviceWrap' : 'regDeviceWrap');
@@ -1261,7 +1268,7 @@ function revealDeviceCode(which) {
 $('authDeviceHelp')?.addEventListener('click', () => revealDeviceCode('auth'));
 $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const body = { username: $('authUser').value.trim(), password: $('authPass').value, captchaId: $('captchaImg').dataset.id, captchaText: $('authCaptcha').value };
+  const body = { username: $('authUser').value.trim(), password: $('authPass').value, captchaId: $('captchaImg').dataset.id, captchaText: $('authCaptcha').value, deviceLabel: deviceLabelOf() };
   const dc = $('authDeviceCode').value.trim();
   if (dc) body.deviceCode = dc;
   $('authErr').textContent = '';
@@ -1279,7 +1286,8 @@ $('registerForm').addEventListener('submit', async (e) => {
   const body = {
     username: $('regUser').value.trim(), nickname: $('regNickname').value.trim(),
     password: $('regPass').value, confirmPassword: $('regConfirm').value,
-    captchaId: $('regCaptchaImg').dataset.id, captchaText: $('regCaptcha').value
+    captchaId: $('regCaptchaImg').dataset.id, captchaText: $('regCaptcha').value,
+    deviceLabel: deviceLabelOf()
   };
   const dc = $('regDeviceCode').value.trim();
   if (dc) body.deviceCode = dc;
@@ -1367,36 +1375,6 @@ document.querySelectorAll('[data-close-form]').forEach((btn) => {
     if (form === $('taskForm')) { $('addTaskBtn').textContent = '+ 新建任务'; exitTaskEdit(); }
   };
 });
-function addStepInput(value = '') {
-  const box = $('stepsInputs');
-  const row = document.createElement('div');
-  row.className = 'step-input';
-  row.innerHTML = `<span>${box.children.length + 1}.</span><input placeholder="第 ${box.children.length + 1} 步做什么，例如：读完第 1 节并记下要点" value="${esc(value)}" /><button type="button">移除</button>`;
-  row.querySelector('button').onclick = () => { row.remove(); renumberSteps(); };
-  box.appendChild(row);
-}
-function renumberSteps() {
-  [...$('stepsInputs').children].forEach((row, i) => {
-    row.querySelector('span').textContent = `${i + 1}.`;
-    row.querySelector('input').placeholder = `第 ${i + 1} 步做什么，例如：读完第 1 节并记下要点`;
-  });
-}
-// 分步完成：默认隐藏输入框，点「分步完成」才展开；截止日大于当天时才出现该入口，且始终非必填
-$('toggleSteps').onclick = () => {
-  const open = $('stepsBox').hidden;
-  $('stepsBox').hidden = !open;
-  $('toggleSteps').setAttribute('aria-expanded', String(open));
-  $('toggleSteps').textContent = open ? '收起分步' : '分步完成';
-  if (open && !$('stepsInputs').children.length) addStepInput();
-};
-$('addStepBtn').onclick = () => addStepInput();
-// 新建任务不再填时间信息；「分步完成」对所有任务可用，输入框默认隐藏，点击后才展开且非必填。
-function syncTaskFields() {
-  $('stepsBox').hidden = true;
-  $('toggleSteps').setAttribute('aria-expanded', 'false');
-  $('toggleSteps').textContent = '分步完成';
-}
-$('taskDue').onchange = syncTaskFields;
 // ---------- 编辑：复用新建表单，提交走 meta 接口做增量更新 ----------
 function exitPlanEdit() {
   editingPlanId = null;
@@ -1425,7 +1403,6 @@ function exitTaskEdit() {
   $('taskForm').querySelector('button[type=submit]').textContent = '保存任务';
   $('addTaskBtn').textContent = '+ 新建任务';
   $('taskTitle').value = ''; $('taskDue').value = localDay();
-  $('stepsInputs').innerHTML = ''; syncTaskFields();
 }
 function enterTaskEdit(id) {
   const t = taskById(id); if (!t) return;
@@ -1438,7 +1415,6 @@ function enterTaskEdit(id) {
   $('taskForm').hidden = false;
   $('taskForm').querySelector('button[type=submit]').textContent = '保存修改';
   $('addTaskBtn').textContent = '取消编辑';
-  $('stepsInputs').innerHTML = ''; syncTaskFields();
   $('taskForm').scrollIntoView({ behavior: 'smooth', block: 'center' });
   $('taskTitle').focus();
 }
@@ -1470,30 +1446,35 @@ $('planForm').addEventListener('submit', async (e) => {
 });
 $('taskForm').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const steps = [...$('stepsInputs').querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
   const day = $('taskDue').value || localDay();
   if (!$('taskTitle').value.trim()) { uiAlert('请填写任务名称'); return; }
-  if (!await uiConfirm(editingTaskId ? '确定保存任务修改？' : '确定新建这个任务？', { title: editingTaskId ? '保存修改' : '新建任务' })) return;
+  const titleSubmit = $('taskTitle').value.trim();
+  const editedId = editingTaskId;
+  if (!await uiConfirm(editedId ? '确定保存任务修改？' : '确定新建这个任务？', { title: editedId ? '保存修改' : '新建任务' })) return;
   try {
     let newId = null;
-    if (editingTaskId) {
-      await api(`/api/tasks/${editingTaskId}/meta`, 'POST', {
-        title: $('taskTitle').value, priority: $('taskPriority').value, color: $('taskColor').value, dueDate: day
+    if (editedId) {
+      await api(`/api/tasks/${editedId}/meta`, 'POST', {
+        title: titleSubmit, priority: $('taskPriority').value, color: $('taskColor').value,
+        dueDate: day, planId: $('taskPlan').value
       });
     } else {
       const r = await api('/api/tasks', 'POST', {
-        planId: $('taskPlan').value, title: $('taskTitle').value, steps,
+        planId: $('taskPlan').value, title: titleSubmit,
         estimateMinutes: 25, priority: $('taskPriority').value, color: $('taskColor').value,
         dueAt: dueIsoFromDay(day)
       });
       newId = r.id;
     }
-    const wasEdit = editingTaskId;
-    exitTaskEdit();
     $('taskForm').hidden = true;
     $('addTaskBtn').textContent = '+ 新建任务';
     if (newId) currentTaskId = newId;
     await load();
+    exitTaskEdit();
+    if (editedId) {
+      const saved = taskById(editedId);
+      uiAlert(saved && saved.title === titleSubmit ? '任务修改已保存' : '任务修改未生效，请重试');
+    }
   } catch (err) { uiAlert(err.message); }
 });
 document.querySelectorAll('.controls button').forEach((b) => {
@@ -1594,7 +1575,6 @@ $('genWeeklyText').onclick = async () => {
   $('planStart').onchange = syncRange;
   $('planEnd').onchange = syncRange;
   syncRange();
-  syncTaskFields();
 })();
 (function () { const d = new Date(); $('todayDate').textContent = `${d.getFullYear()} 年 ${d.getMonth() + 1} 月 ${d.getDate()} 日 · 周${['日','一','二','三','四','五','六'][d.getDay()]}`; })();
 setInterval(() => { if (!$('appMain').hidden && currentTaskId) renderExecution(); }, 500);
@@ -1836,7 +1816,12 @@ function renderAccess() {
   };
   draw('allowList', a.whitelist || [], 'whitelist', 'allowCount');
   draw('denyList', a.blacklist || [], 'blacklist', 'denyCount');
-  const devices = a.devices || [];
+  const seenDev = new Set();
+  const devices = (a.devices || []).filter((d) => {
+    const k = [d.username || '', d.label || '', d.lastIp || ''].join('|');
+    if (seenDev.has(k)) return false;
+    seenDev.add(k); return true;
+  });
   $('deviceCount').textContent = devices.length + ' 台';
   $('deviceList').innerHTML = devices.length
     ? devices.map((d) => `<div class="access-item"><code>${esc(d.label || d.username || '设备')}</code><span class="muted">${esc(d.lastIp || '')}${d.current ? ' · 当前设备' : ''} · ${esc(d.lastSeenAt || '')}</span>${caps.super ? `<button type="button" data-device-del="${esc(d.id)}">移除</button>` : ''}</div>`).join('')
