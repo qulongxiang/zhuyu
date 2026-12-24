@@ -2,9 +2,9 @@
 // /api/* 永不缓存，避免验证码与业务数据被旧响应污染。版本升级时通知页面刷新。
 // 页面资源带版本号（?v=23），离线回退用 ignoreSearch 匹配无版本号的外壳缓存，
 // 避免网络抖动时只回 HTML、样式与脚本 404，导致页面永久停在启动态。
-const CACHE = 'plan-timer-v28';
+const CACHE = 'plan-timer-v29';
 const SHELL = ['/', '/index.html', '/styles.css', '/app.js', '/manifest.webmanifest', '/icon-192.png', '/icon-512.png'];
-const VERSIONED = ['/styles.css?v=28', '/app.js?v=28'];
+const VERSIONED = ['/styles.css?v=29', '/app.js?v=29'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(

@@ -11,7 +11,7 @@
   <meta name="theme-color" content="#f4f8f6" />
   <link rel="manifest" href="/manifest.webmanifest" />
   <link rel="icon" href="/icon-192.png" />
-  <link rel="stylesheet" href="/styles.css?v=28" />
+  <link rel="stylesheet" href="/styles.css?v=29" />
 </head>
 <body>
   <div class="atmos" aria-hidden="true"></div>
@@ -226,6 +226,7 @@
           <div class="controls">
             <button data-act="start" class="primary">开始</button><button data-act="pause">暂停</button>
             <button data-act="resume">继续</button><button data-act="delay">延期 10 分钟</button>
+            <button data-act="estimate">修改总时长</button>
             <button data-act="complete" class="primary">完成</button><button data-act="void" class="ghost">作废</button>
           </div>
           <div id="runState" class="muted run-state"></div>
@@ -350,7 +351,7 @@
 
     <section class="panel" id="suggestionSection" data-group="collect">
       <div class="panel-head">
-        <div class="panel-heading"><i class="panel-bar"></i><div><h2>规划建议</h2><span class="panel-caption">每条建议都带上「为什么」</span></div></div>
+        <div class="panel-heading"><i class="panel-bar"></i><div><h2>规划建议</h2><span class="panel-caption">基于真实执行情况的多角度建议 · 每条都带「依据」与「下一步」</span></div></div>
         <button id="refreshSuggestions" class="btn-ghost small">重新计算</button>
       </div>
       <div id="suggestionList" class="cards"></div>
@@ -514,6 +515,6 @@
 
   </main>
 
-  <script src="/app.js?v=28"></script>
+  <script src="/app.js?v=29"></script>
 </body>
 </html>

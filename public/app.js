@@ -620,7 +620,8 @@ function renderPlans() {
     const due = dateOnly(p.target_date);
     const hasTasks = (p.tasks || []).length > 0;
     const acts = voided ? ''
-      : `<button data-plan-act="edit" data-id="${esc(p.id)}">编辑</button><button data-plan-act="complete" data-id="${esc(p.id)}">立即完成</button>`
+      : `<button data-plan-act="edit" data-id="${esc(p.id)}">编辑</button>`
+        + (planGroup(p) === 'done' ? `<button data-plan-act="activate" data-id="${esc(p.id)}">激活继续完成</button>` : `<button data-plan-act="complete" data-id="${esc(p.id)}">立即完成</button>`)
         + (hasTasks ? `<button data-plan-act="void" data-id="${esc(p.id)}">作废</button>` : `<button data-plan-act="delete" data-id="${esc(p.id)}">删除</button>`);
     const finish = p.completed_at ? `<span>实际完成 ${esc(dateOnly(p.completed_at))}</span>` : '';
     // v25：进度看板融合进计划列表 —— 每条计划直接显示完成率 / 连续打卡 / 预计完成 / 打卡次数与时长
@@ -656,15 +657,19 @@ function renderPlans() {
         catch (e) { uiAlert(e.message); }
         return;
       }
-      const names = { complete: '立即完成', void: '作废', delete: '删除' };
+      const names = { complete: '立即完成', void: '作废', delete: '删除', activate: '激活继续完成' };
       const texts = {
         complete: '确定立即完成这个计划？其下未完成任务会一并完成并记录打卡。',
         void: '确定作废这个计划？有关联的任务也会同时标记作废，记录仍会保留。',
-        delete: '确定删除这个计划？删除后不可恢复。'
+        delete: '确定删除这个计划？删除后不可恢复。',
+        activate: '确定激活这个计划继续完成？计划下已完成的任务会恢复为待完成，并撤销自动生成的打卡记录。'
       };
       if (!await uiConfirm(texts[act], { danger: act === 'delete' || act === 'void', title: names[act] + '计划' })) return;
-      try { await api(`/api/plans/${id}/${act}`, 'POST', {}); await load(); }
-      catch (e) { uiAlert(e.message); }
+      try {
+        const r = await api(`/api/plans/${id}/${act}`, 'POST', {});
+        await load();
+        if (act === 'activate') uiAlert(`计划已激活，恢复 ${r.reactivated || 0} 个任务继续完成`);
+      } catch (e) { uiAlert(e.message); }
     };
   });
   const options = all.filter((p) => p.status !== 'voided').map((p) => `<option value="${esc(p.id)}">${esc(p.title)}</option>`).join('');
@@ -718,6 +723,7 @@ function renderExecTaskList() {
           <span class="exec-done-plan">${esc(plan ? plan.title : '独立任务')}</span>
           <span class="exec-done-meta">预估 ${Number(t.estimate_minutes) || 25} 分钟<span class="dot-sep">·</span>专注 ${fmtDur(t.actual_focus_sec || 0)}</span>
           <span class="exec-done-tag">已完成</span>
+          <div class="exec-done-summary">自动汇总：${esc(t.summary || gentleSummaryLocal(t))}${t.completed_at ? `（完成于 ${esc(clockOf(t.completed_at))}）` : ''}</div>
         </div>`;
       }).join('') : '<div class="muted">还没有已执行完成的任务</div>')
     : (pg.items.length ? pg.items.map((t) => {
@@ -757,9 +763,11 @@ function renderTaskList() {
     const planInfo = plan ? `所属计划：<b>${esc(plan.title)}</b>` : '独立任务（无所属计划）';
     const source = t.source_backlog_id && bm[t.source_backlog_id] ? ` · 预备：${esc(bm[t.source_backlog_id])}` : '';
     const canDelete = t.status === 'todo' && !t.run_started_at;
-    const canFinish = !voided && t.status !== 'done';
+    const canFinish = !voided && t.status !== 'done' && t.status !== 'skipped';
+    const canActivate = t.status === 'done' || t.status === 'skipped';
     const acts = voided ? ''
       : `<button data-task-act="edit" data-id="${esc(t.id)}">编辑</button>`
+        + (canActivate ? `<button data-task-act="activate" data-id="${esc(t.id)}">激活继续完成</button>` : '')
         + (canFinish ? `<button data-task-act="complete" data-id="${esc(t.id)}">立即完成</button>` : '')
         + (canDelete ? `<button data-task-act="delete" data-id="${esc(t.id)}">删除</button>` : `<button data-task-act="void" data-id="${esc(t.id)}">作废</button>`);
     return `<div class="item ${voided ? 'voided' : ''} ${t.status === 'done' ? 'done' : ''} ${toneClass(t.color)}" data-id="${esc(t.id)}">
@@ -776,9 +784,10 @@ function renderTaskList() {
       const texts = {
         complete: '确定立即完成这个任务？完成后会自动记录一次打卡。',
         void: '确定作废这个任务？记录仍会保留。',
-        delete: '确定删除这个任务？删除后不可恢复。'
+        delete: '确定删除这个任务？删除后不可恢复。',
+        activate: '确定激活这个任务继续完成？任务会恢复为待完成，并撤销自动生成的打卡记录；已有专注时长会保留。'
       };
-      if (!await uiConfirm(texts[act], { danger: act === 'delete', title: act === 'complete' ? '立即完成任务' : act === 'delete' ? '删除任务' : '作废任务' })) return;
+      if (!await uiConfirm(texts[act], { danger: act === 'delete', title: act === 'complete' ? '立即完成任务' : act === 'delete' ? '删除任务' : act === 'activate' ? '激活任务继续完成' : '作废任务' })) return;
       try {
         await api(`/api/tasks/${id}/${act}`, 'POST', {});
         if (currentTaskId === id && act !== 'complete') currentTaskId = null;
@@ -810,7 +819,7 @@ function renderExecution() {
   $('progressBar').dataset.w = String(Math.min(100, Math.max(0, Math.round(used / total * 100 / 5) * 5)));
   $('runState').textContent = `已专注 ${fmtDur(used)} · 暂停 ${t.pause_count || 0} 次 · 延期 ${t.delay_count || 0} 次`;
   const rows = [
-    ['原计划时长', `${fmtDur(total)}（${t.estimate_minutes} 分钟）`],
+    ['预计总时长', `${fmtDur(total)}（${t.estimate_minutes} 分钟，可点「修改总时长」调整）`],
     ['调整后目标', fmtDur((t.delay_count || 0) * 600 + total)],
     ['实际专注', fmtDur(t.actual_focus_sec || 0)],
     ['暂停', `${t.pause_count || 0} 次 / ${fmtDur(t.paused_sec || 0)}`],
@@ -818,7 +827,9 @@ function renderExecution() {
     ['实际完成', t.completed_at ? clockOf(t.completed_at) : '进行中']
   ];
   $('summaryRows').innerHTML = rows.map(([k, v]) => `<div>${k}　<b>${esc(v)}</b></div>`).join('');
-  $('summaryText').textContent = summaryCache[t.id] || (t.status === 'done' ? gentleSummaryLocal(t) : null) || '完成任务后自动生成汇总描述。';
+  $('summaryText').textContent = t.status === 'done'
+    ? (t.summary || summaryCache[t.id] || gentleSummaryLocal(t))
+    : (summaryCache[t.id] || '完成任务后自动生成汇总描述。');
 }
 
 // 预备池：状态筛选 + 结构化卡片（收集信息 → 分析结果 → 明确去向）
@@ -843,6 +854,12 @@ function renderBacklog() {
     const analysis = a ? `<div class="pool-analysis">
       <div class="pool-analysis-head"><span class="pool-kicker">分析结果</span><span class="muted">${esc(providerLabel(a.provider))}</span></div>
       <p class="pool-summary">${esc(a.summary || '—')}</p>
+      ${(a.dimensions || []).length ? `<div class="pool-dimensions">${a.dimensions.map((d) => `<div class="pool-dim">
+        <span class="pool-kicker">${esc(d.angle)}</span>
+        <p class="pool-dim-conclusion">${esc(d.conclusion)}</p>
+        <p class="pool-dim-evidence">依据：${esc(d.evidence)}</p>
+        <p class="pool-dim-action">下一步：${esc(d.action)}</p>
+      </div>`).join('')}</div>` : ''}
       <div class="pool-analysis-grid">
         <div class="pool-block">
           <span class="pool-kicker">拆解步骤 · ${steps.length} 步 / 约 ${minutes} 分钟</span>
@@ -881,7 +898,7 @@ function renderBacklog() {
     btn.onclick = async () => {
       const act = btn.dataset.act;
       const asks = {
-        analyze: '确定分析这条预备计划？会生成拆解步骤与预计周期。',
+        analyze: '确定分析这条预备计划？会结合你近期的真实执行情况，生成多角度分析、拆解步骤与预计周期。',
         'delete-analysis': '删除这份分析结果？删除后可重新分析。',
         promote: '确定转正计划？将按分析结果生成正式计划与任务。',
         'to-task': '确定转正任务？会生成一个独立任务，功能与正常新建的任务一致。',
@@ -904,7 +921,8 @@ function renderSuggestions() {
   const pg = pageSlice('suggestions', byRecent(state.suggestions));
   $('suggestionList').innerHTML = pg.items.map((s) => `
     <div class="card"><div class="tag">${esc(s.kind)} · 置信度 ${Number(s.confidence).toFixed(2)}</div>
-      <div class="title">${esc(s.content)}</div><div class="reason">为什么：${esc(s.reason)}</div>
+      <div class="title">${esc(s.content)}</div>
+      ${String(s.reason || '').split('｜').map((part) => `<div class="reason">${esc(part)}</div>`).join('') || '<div class="reason">为什么：暂无依据</div>'}
       <div class="actions"><button data-id="${esc(s.id)}">采纳</button></div></div>`).join('') || '<div class="muted">暂无建议，添加几个任务后点「重新计算」</div>';
   $('suggestionList').querySelectorAll('button[data-id]').forEach((b) => {
     b.onclick = async () => {
@@ -1481,12 +1499,28 @@ document.querySelectorAll('.controls button').forEach((b) => {
   b.onclick = async () => {
     const id = currentTaskId;
     if (!id) { uiAlert('请先从上方任务列表选择任务'); return; }
+    const act = b.dataset.act;
+    if (act === 'estimate') {
+      const t = taskById(id);
+      const v = await uiPrompt('预计总完成时间（分钟，5–1440）', String(t?.estimate_minutes || 25), {
+        title: '修改预计总时长', type: 'number',
+        validate: (x) => { const n = Number(x); return Number.isInteger(n) && n >= 5 && n <= 1440; },
+        error: '请输入 5–1440 之间的整数分钟'
+      });
+      if (!v) return;
+      try {
+        await api(`/api/tasks/${id}/estimate`, 'POST', { estimateMinutes: Number(v) });
+        await load();
+        uiAlert(`预计总时长已更新为 ${v} 分钟，倒计时与汇总已同步调整`);
+      } catch (err) { uiAlert(err.message); }
+      return;
+    }
     const actNames = { start: '开始', pause: '暂停', resume: '继续', delay: '延期 10 分钟', complete: '完成', void: '作废' };
-    if (!await uiConfirm(`确定「${actNames[b.dataset.act] || b.dataset.act}」当前任务？`, { title: '执行台操作', danger: b.dataset.act === 'void' })) return;
+    if (!await uiConfirm(`确定「${actNames[act] || act}」当前任务？`, { title: '执行台操作', danger: act === 'void' })) return;
     try {
-      const result = await api(`/api/tasks/${id}/${b.dataset.act}`, 'POST', {});
-      if (b.dataset.act === 'complete') summaryCache[id] = result.summary;
-      if (b.dataset.act === 'void') currentTaskId = null;
+      const result = await api(`/api/tasks/${id}/${act}`, 'POST', {});
+      if (act === 'complete') summaryCache[id] = result.summary;
+      if (act === 'void') currentTaskId = null;
       await load();
     } catch (err) { uiAlert(err.message); }
   };

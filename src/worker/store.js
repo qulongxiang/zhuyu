@@ -620,12 +620,14 @@ function deleteAccountCascade(targetId) {
   db.prepare(`DELETE FROM task_steps WHERE task_id IN (${owned})`).run(targetId, targetId);
   db.prepare(`DELETE FROM logs WHERE task_id IN (${owned})`).run(targetId, targetId);
   db.prepare(`DELETE FROM reminders WHERE task_id IN (${owned})`).run(targetId, targetId);
+  // suggestions 关联 task_id，必须在删除任务前清理，否则触发外键约束
+  db.prepare(`DELETE FROM suggestions WHERE task_id IN (${owned}) OR user_id = ?`).run(targetId, targetId, targetId);
   db.prepare('DELETE FROM tasks WHERE plan_id IN (SELECT id FROM plans WHERE user_id = ?) OR user_id = ?').run(targetId, targetId);
   db.prepare('DELETE FROM ai_analyses WHERE backlog_id IN (SELECT id FROM backlog_items WHERE user_id = ?)').run(targetId);
   db.prepare('UPDATE plans SET parent_id = NULL WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM plans WHERE user_id = ?').run(targetId);
   db.prepare('DELETE FROM backlog_items WHERE user_id = ?').run(targetId);
-  for (const table of ['suggestions', 'snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions', 'task_checkins', 'weekly_reports', 'trusted_devices']) {
+  for (const table of ['snapshots', 'feature_requests', 'password_reset_requests', 'event_logs', 'sessions', 'task_checkins', 'weekly_reports', 'trusted_devices']) {
     db.prepare(`DELETE FROM ${table} WHERE user_id = ?`).run(targetId);
   }
   db.prepare('DELETE FROM accounts WHERE user_id = ?').run(targetId);
@@ -718,6 +720,17 @@ function gentleSummary(t) {
 function taskStarted(t) {
   return !!t.run_started_at || ['doing', 'done', 'skipped'].includes(t.status);
 }
+// 激活继续完成：把已完成 / 已跳过任务恢复为待完成，撤销由完成动作自动产生的打卡流水，保留真实专注时长。
+// 同时清空所属计划的完成标记，避免计划列表仍按「所有任务完成」判定为已完成。
+function restoreTaskActivation(id, uid) {
+  for (const r of db.prepare('SELECT id, note FROM task_checkins WHERE task_id = ? AND user_id = ?').all(id, uid)) {
+    const note = r.note ? vault.dec(r.note) : '';
+    if (!note || note === '补卡完成') db.prepare('DELETE FROM task_checkins WHERE id = ?').run(r.id);
+  }
+  db.prepare("UPDATE tasks SET status = 'todo', completed_at = NULL, run_active_since = NULL WHERE id = ? AND status IN ('done','skipped')").run(id);
+  db.prepare("UPDATE plans SET completed_at = NULL, status = 'active' WHERE id = (SELECT plan_id FROM tasks WHERE id = ?) AND id NOT LIKE 'inbox-%'").run(id);
+  logEvent(id, 'activated', null, null);
+}
 function deleteTaskCascade(id) {
   db.prepare('DELETE FROM reminders WHERE task_id = ?').run(id);
   db.prepare('DELETE FROM logs WHERE task_id = ?').run(id);
@@ -745,50 +758,106 @@ const SKILL_RULES = [
   { keys: ['演讲', '汇报', '答辩', '表达', '分享'], foundation: '结构化表达', foundationMin: 90, advanced: '演练与反馈闭环', advancedMin: 240, reason: '表达类任务的核心差距在演练次数，不在讲稿字数。' }
 ];
 function localAnalyze(item, uid) {
+  const r = userReality(uid);
   const text = `${item.title} ${item.notes || ''} ${item.desired_outcome || ''}`.toLowerCase();
-  const matched = SKILL_RULES.filter((r) => r.keys.some((k) => text.includes(k)));
+  const matched = SKILL_RULES.filter((rule) => rule.keys.some((k) => text.includes(k)));
   const deep = text.includes('深入') || text.includes('进阶') || text.includes('系统') || text.includes('精通') || item.urgency === 'not_urgent_important';
   const skills = (matched.length ? matched : [{
     foundation: '任务拆解与复盘方法', foundationMin: 60, advanced: '领域专项方法', advancedMin: 120,
     reason: '没有识别到明确领域，先补通用的拆解与复盘方法，比直接上手更稳。'
-  }]).flatMap((r) => {
-    const list = [{ name: r.foundation, level: '基础补充', minutes: r.foundationMin, suggestion: `先用 ${r.foundationMin} 分钟掌握够用的基础，够用就停，不追求系统学完。`, reason: r.reason }];
-    if (deep) list.push({ name: r.advanced, level: '深入学习', minutes: r.advancedMin, suggestion: `完成第一版产出后再投入 ${r.advancedMin} 分钟深入，避免学完才动手。`, reason: '你已经标了深入/长期，或这件事重要不紧急，适合在第一版之后做系统提升。' });
+  }]).flatMap((rule) => {
+    const list = [{ name: rule.foundation, level: '基础补充', minutes: rule.foundationMin, suggestion: `先用 ${rule.foundationMin} 分钟掌握够用的基础，够用就停，不追求系统学完。`, reason: rule.reason }];
+    if (deep) list.push({ name: rule.advanced, level: '深入学习', minutes: rule.advancedMin, suggestion: `完成第一版产出后再投入 ${rule.advancedMin} 分钟深入，避免学完才动手。`, reason: '你已经标了深入/长期，或这件事重要不紧急，适合在第一版之后做系统提升。' });
     return list;
   });
-  const skillStep = { step: `完成一次「${skills[0].name}」基础练习`, minutes: 25, reason: '把技能补齐也做成一个可完成的小块，而不是模糊地「抽空学」。' };
+  const slot = Math.max(15, Math.min(60, Math.round(r.defaultEstimate * r.overrunRatio / 5) * 5));
+  const big = Math.min(90, slot * 2);
   const decomposition = [
-    { step: '定义验收标准和任务边界', minutes: 25, reason: '先定做到什么算完成，避免范围无限扩大。' },
-    { step: '列出需要的资料和工具', minutes: 25, reason: '资料缺失是最常见的启动卡点，先备齐再动手。' },
-    skillStep,
-    { step: '完成第一版核心产出', minutes: 50, reason: '50 分钟是一次专注的舒适上限，超过就再拆一层。' },
-    { step: '自检、交付与记录卡点', minutes: 25, reason: '交付时记下卡点，下一轮建议会更准。' }
+    { step: `明确「${item.title}」的验收标准与任务边界`, minutes: slot, reason: `先定做到什么算完成；按你单步偏好 ${r.defaultEstimate} 分钟、近 30 天预估偏差 ${r.overrunRatio} 倍折算为 ${slot} 分钟。` },
+    { step: '列出需要的资料、工具与最小可交付版本', minutes: slot, reason: '资料缺失与范围过大是最常见的启动卡点，先备齐并圈定最小版本。' },
+    { step: `完成一次「${skills[0].name}」基础练习`, minutes: slot, reason: '把技能补齐做成一个可完成的小块，而不是模糊地「抽空学」。' },
+    { step: '完成第一版核心产出并自检', minutes: big, reason: `单次专注控制在 ${big} 分钟内，超过再拆一层；完成后按验收标准逐条核对。` },
+    { step: '交付、记录实际用时与卡点', minutes: slot, reason: '记下真实用时与卡点，用于校准下次预估和规划建议。' }
   ];
-  const user = db.prepare('SELECT max_daily_focus, default_estimate FROM users WHERE id = ?').get(uid);
-  const perSlot = user?.default_estimate || 25;
-  const slots = user?.max_daily_focus || 3;
-  const capacity = perSlot * slots;
   const workMinutes = decomposition.reduce((s, x) => s + x.minutes, 0);
   const learnMinutes = skills.reduce((s, x) => s + x.minutes, 0);
   const total = workMinutes + learnMinutes;
-  const workingDays = Math.max(1, Math.ceil(total / capacity));
-  const buffer = item.urgency === 'urgent_important' ? 1 : item.urgency === 'not_urgent_important' ? 1 : 2;
+  // 容量以近 14 天真实日均专注为准；没有打卡历史时才退回到用户设置的每日重点数
+  const capacity = r.avgDailyMin > 0 ? r.avgDailyMin : r.defaultEstimate * r.maxDailyFocus;
+  const capacitySource = r.avgDailyMin > 0
+    ? `近 14 天打卡 ${r.days14} 天共 ${r.minutes14} 分钟，真实日均 ${r.avgDailyMin} 分钟`
+    : `暂无近 14 天打卡记录，按单步 ${r.defaultEstimate} 分钟 × 每天 ${r.maxDailyFocus} 个重点估算`;
+  const workingDays = Math.max(1, Math.ceil(total / Math.max(15, capacity)));
+  const biasBuffer = r.overrunRatio > 1.25 ? 1 : 0;
+  const quadBuffer = item.urgency === 'urgent_important' ? 1 : item.urgency === 'not_urgent_important' ? 2 : 1;
+  const buffer = quadBuffer + biasBuffer;
   const days = workingDays + buffer;
-  const cycle = { days, label: days <= 7 ? `${days} 天` : `${Math.ceil(days / 7)} 周左右`, reason: `按每天最多 ${slots} 个重点、每项 ${perSlot} 分钟（约 ${capacity} 分钟/天）计算：执行 ${workMinutes} 分钟 + 技能补齐 ${learnMinutes} 分钟 = ${total} 分钟，需要 ${workingDays} 天，再加 ${buffer} 天缓冲应对打断。` };
+  const cycle = {
+    days, label: days <= 7 ? `${days} 天` : `${Math.ceil(days / 7)} 周左右`,
+    reason: `${capacitySource}；执行 ${workMinutes} 分钟 + 技能补齐 ${learnMinutes} 分钟 = ${total} 分钟，需 ${workingDays} 天，加 ${quadBuffer} 天四象限缓冲${biasBuffer ? `与 ${biasBuffer} 天预估偏差缓冲` : ''}。当前还有 ${r.openTasks} 件未完成任务（其中逾期 ${r.overdueTasks} 件），如继续加码需同步调整既有排期。`
+  };
+  const hardCnt = r.reasons['太难'] || 0, interruptCnt = r.reasons['被打断'] || 0;
+  const loadVerdict = r.overdueTasks > 0 ? '当前已有逾期任务，先清逾期再启动这条，否则会继续拉长战线'
+    : r.todayLoad >= r.maxDailyFocus ? `今天已排 ${r.todayLoad} 件到期/逾期任务，达到每日 ${r.maxDailyFocus} 个重点上限，建议排期而非立刻加码`
+      : r.avgDailyMin > 0 ? `按真实日均 ${r.avgDailyMin} 分钟，可以在 ${days <= 7 ? '本周' : '未来几周'}稳定安排 ${r.defaultEstimate} 分钟时段`
+        : '缺少历史节奏数据，建议先用 1 个 25 分钟时段试跑后再估算';
+  const priorityVerdict = {
+    urgent_important: '紧急且重要：建议今天先完成第一步，不等待状态',
+    urgent_not_important: '紧急不重要：只做到够用，能转交就转交',
+    not_urgent_important: '重要不紧急：固定每周时段投入，避免拖成紧急',
+    not_urgent_not_important: '不紧急不重要：可暂缓或放弃，放下也是计划的一部分'
+  }[item.urgency] || '按普通优先级排期';
+  const dimensions = [
+    {
+      angle: '容量可行性',
+      conclusion: loadVerdict,
+      evidence: `${capacitySource}；当前未完成 ${r.openTasks} 件、逾期 ${r.overdueTasks} 件、临近 ${r.soonTasks} 件。`,
+      action: r.overdueTasks > 0 ? `先把 ${r.overdueList[0] ? `「${r.overdueList[0].title}」等逾期任务` : '逾期任务'}处理掉，再给这条预留 ${slot} 分钟。` : `先安排 1 个 ${slot} 分钟时段，观察真实用时后再决定是否加时段。`
+    },
+    {
+      angle: '优先级与取舍',
+      conclusion: priorityVerdict,
+      evidence: `标记「${URGENCY_NAME[item.urgency] || item.urgency}」、优先级「${PRIORITY_NAME[item.priority] || '普通'}」；历史标记「不重要」${r.reasons['不重要'] || 0} 次。`,
+      action: item.urgency === 'not_urgent_not_important' ? '先放入预备池不转正，等确认确实需要再启动。' : `按「${URGENCY_NAME[item.urgency] || item.urgency}」排入对应日程，避免与逾期任务抢时段。`
+    },
+    {
+      angle: '拆解与里程碑',
+      conclusion: `拆成 ${decomposition.length} 步，总投入约 ${workMinutes} 分钟执行 + ${learnMinutes} 分钟技能补齐，预计 ${cycle.label}完成。`,
+      evidence: `近 30 天已完成 ${r.done30} 件，实际专注 / 预估平均 ${r.overrunRatio} 倍；单步按 ${slot} 分钟、核心产出按 ${big} 分钟设定。`,
+      action: `第一个里程碑只做「${decomposition[0].step}」，用 ${slot} 分钟产出明确的完成标准。`
+    },
+    {
+      angle: '技能与卡点',
+      conclusion: matched.length ? `识别到需补齐「${skills[0].name}」${deep ? `并深入「${skills[1]?.name || skills[0].name}」` : ''}。` : '未识别到特定领域技能，主要风险在启动与拆解而非专业能力。',
+      evidence: `累计暂停 ${r.pauseCount} 次、延期 ${r.delayCount} 次；「太难」${hardCnt} 次、「被打断」${interruptCnt} 次。`,
+      action: hardCnt > 0 ? '把第一步缩到 15–25 分钟并写出具体动作，降低「太难」触发概率。' : interruptCnt > 0 || r.pauseCount >= 3 ? '固定一段不被打断的专注时段，先把手机等干扰移开。' : `按技能补齐路径先练 ${skills[0].minutes} 分钟基础，够用就停。`
+    },
+    {
+      angle: '风险与缓冲',
+      conclusion: `预估偏差 ${r.overrunRatio} 倍、缓冲 ${buffer} 天，风险主要在范围扩张与既有任务挤压。`,
+      evidence: `${capacitySource}；无截止日任务 ${r.noDueTasks} 件、超过 7 天未动任务 ${r.staleTasks} 件、空计划 ${r.emptyPlans} 个。`,
+      action: `先交付最小可交付版本并记录真实用时，${item.desired_outcome ? '对照你写的完成标准验收' : '补上完成标准后再验收'}，再决定是否投入深入部分。`
+    }
+  ];
   const warnings = {
     urgent_important: ['紧急且重要，建议今天就启动第一步，不要等状态好。'],
     urgent_not_important: ['紧急但不重要，建议只做到够用，或直接转交给别人。'],
     not_urgent_important: ['重要但不紧急，建议固定每周投入，否则容易拖成紧急。'],
     not_urgent_not_important: ['不紧急也不重要，建议先放着，或者干脆放弃——放下也是计划的一部分。']
   }[item.urgency] || [];
+  if (r.overdueTasks > 0) warnings.push(`当前有 ${r.overdueTasks} 件逾期任务未完成，新增事项前请先处理逾期。`);
+  if (r.overrunRatio > 1.25) warnings.push(`近 30 天实际用时约为预估的 ${r.overrunRatio} 倍，排期已按此放大单步时长并增加缓冲。`);
+  const questions = [];
+  if (!item.desired_outcome) questions.push('你希望最终的交付物长什么样，做到什么算完成？');
+  if (!item.notes) questions.push('有哪些背景、约束或已有资料需要提前准备？');
+  questions.push('每周大概能稳定为这件事投入几个 25 分钟时段？');
   return {
     provider: 'local',
     payload: {
-      summary: `「${item.title}」拆成 ${decomposition.length} 步，预计 ${cycle.label}完成；建议先补 ${skills[0].name}。`,
+      summary: `「${item.title}」从容量、优先级、拆解、技能卡点与风险五个角度看，预计 ${cycle.label}完成；${loadVerdict}。`,
       urgency_name: URGENCY_NAME[item.urgency] || item.urgency,
       priority_name: PRIORITY_NAME[item.priority] || '普通',
-      decomposition, cycle, skills, warnings,
-      questions: ['你希望最终的交付物长什么样？', '每周大概能稳定投入多少时间？']
+      dimensions, decomposition, cycle, skills, warnings, questions
     }
   };
 }
@@ -799,14 +868,25 @@ function validateAnalysis(payload) {
   if (!payload.decomposition.every((s) => s && s.step && s.reason)) return false;
   if (Array.isArray(payload.skills) && payload.skills.some((s) => !s || !s.name || !s.reason)) return false;
   if (payload.cycle && !payload.cycle.reason) return false;
+  if (!Array.isArray(payload.dimensions) || payload.dimensions.length < 3) return false;
+  if (!payload.dimensions.every((d) => d && d.angle && d.conclusion && d.evidence && d.action)) return false;
   return true;
 }
 const cut = (v, n = 800) => String(v ?? '').slice(0, n);
-async function llmAnalyze(item, cfg) {
-  // 只发送预备计划本身的字段，且逐项截断，避免超长内容外发或拖垮请求
+async function llmAnalyze(item, cfg, uid) {
+  // 只发送预备计划字段与脱敏后的真实执行统计，且逐项截断，避免超长内容外发或拖垮请求
+  const r = userReality(uid);
   const input = {
     title: cut(item.title, 200), urgency: item.urgency, priority: item.priority,
-    notes: cut(item.notes, 800), desired_outcome: cut(item.desired_outcome, 400)
+    notes: cut(item.notes, 800), desired_outcome: cut(item.desired_outcome, 400),
+    userContext: {
+      last14DaysCheckinDays: r.days14, last14DaysMinutes: r.minutes14, avgDailyMinutes: r.avgDailyMin,
+      defaultEstimateMinutes: r.defaultEstimate, maxDailyFocus: r.maxDailyFocus,
+      openTasks: r.openTasks, overdueTasks: r.overdueTasks, soonTasks: r.soonTasks,
+      doneLast30Days: r.done30, overrunRatio: r.overrunRatio, reasons: r.reasons,
+      pauseCount: r.pauseCount, delayCount: r.delayCount, noDueTasks: r.noDueTasks,
+      staleTasks: r.staleTasks, emptyPlans: r.emptyPlans, streak: r.streak
+    }
   };
   const res = await fetch(`${cfg.baseUrl}/chat/completions`, {
     method: 'POST',
@@ -815,7 +895,7 @@ async function llmAnalyze(item, cfg) {
       model: cfg.model,
       response_format: { type: 'json_object' },
       messages: [
-        { role: 'system', content: '你是计划拆解助手。只输出 JSON，字段为 summary/decomposition/cycle/skills/warnings/questions；decomposition 每项含 step/minutes/reason，skills 每项含 name/level/minutes/suggestion/reason，cycle 含 days/label/reason。每条建议都必须带 reason 字段，理由要引用用户提供的数据。' },
+        { role: 'system', content: '你是务实的计划分析助手。只输出 JSON，字段为 summary/dimensions/decomposition/cycle/skills/warnings/questions。dimensions 至少含 4 个角度（容量可行性、优先级与取舍、拆解与里程碑、技能与卡点、风险与缓冲），每项含 angle/conclusion/evidence/action；evidence 必须引用 userContext 中的真实数字，action 必须可执行。decomposition 每项含 step/minutes/reason，skills 每项含 name/level/minutes/suggestion/reason，cycle 含 days/label/reason。禁止泛泛而谈或脱离用户实际数据，任何结论都要有依据与下一步动作。' },
         { role: 'user', content: JSON.stringify(input) }
       ]
     }),
@@ -842,13 +922,13 @@ async function analyzeBacklog(rawItem, uid) {
   const cfg = aiConfig();
   let result;
   if (cfg.enabled) {
-    try { result = await llmAnalyze(item, cfg); }
+    try { result = await llmAnalyze(item, cfg, uid); }
     catch (err) {
-      // 失败自动回落本地规则，并在卡片里标注，绝不伪装成模型输出
+      // 失败或输出不符合多维实际口径时回落本地规则，并在卡片里标注，绝不伪装成模型输出
       result = localAnalyze(item, uid);
       result.provider = 'local-fallback';
       result.fallbackReason = publicError(err, '模型暂不可用');
-      result.payload.warnings.push('这次由本地规则给出建议：模型暂不可用，内容仍然可用。');
+      result.payload.warnings.push('这次由本地规则给出多维分析：模型暂不可用或输出未达要求，内容仍然可用。');
     }
   } else result = localAnalyze(item, uid);
   // 重新分析覆盖旧结果：只保留最新一份，避免卡片里出现多份互相矛盾的建议。
@@ -869,30 +949,89 @@ function suggestionsFor(uid) {
   return db.prepare('SELECT * FROM suggestions WHERE user_id = ? ORDER BY created_at DESC').all(uid).map((s) => decRow('suggestions', s));
 }
 function refreshSuggestions(uid) {
-  const plans = db.prepare("SELECT id, type, target_date FROM plans WHERE user_id = ? AND status = 'active'").all(uid);
-  const todayPlans = plans.filter((p) => p.type === 'day');
-  const add = (taskId, kind, content, reason, minutes) => {
+  const r = userReality(uid);
+  // 重新计算先清掉未采纳的旧建议，只保留已采纳记录，避免新旧口径混杂
+  db.prepare('DELETE FROM suggestions WHERE user_id = ? AND accepted IS NULL').run(uid);
+  const add = (taskId, kind, content, reason, minutes, confidence = 0.8) => {
     const exists = db.prepare('SELECT id FROM suggestions WHERE user_id = ? AND task_id IS ? AND kind = ? AND accepted IS NULL').get(uid, taskId ?? null, kind);
     if (exists) return;
-    db.prepare('INSERT INTO suggestions (id, user_id, task_id, kind, content, reason, estimated_minutes) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(randomUUID(), uid, taskId ?? null, kind, vault.enc(content), vault.enc(reason), minutes ?? null);
+    db.prepare('INSERT INTO suggestions (id, user_id, task_id, kind, content, reason, estimated_minutes, confidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(randomUUID(), uid, taskId ?? null, kind, vault.enc(content), vault.enc(reason), minutes ?? null, confidence);
   };
-  for (const plan of todayPlans) {
-    const tasks = db.prepare("SELECT id, title, estimate_minutes FROM tasks WHERE plan_id = ? AND status != 'skipped'").all(plan.id).map((t) => ({ ...t, title: vault.dec(t.title) }));
-    if (tasks.length > 3) add(null, 'limit', '今天只保留 3 件必做，其余移到待办池', `今天排了 ${tasks.length} 件，超过每日重点上限；计划越满越容易整体拖延。`, null);
-    for (const t of tasks) {
-      if (t.estimate_minutes > 60) add(t.id, 'split', `把「${t.title}」拆成 2 个 25 分钟的小步骤`, `单个任务预估 ${t.estimate_minutes} 分钟，超过一次专注的舒适区间。`, 25);
-      const hard = db.prepare("SELECT count(*) AS n FROM logs WHERE task_id = ? AND reason = '太难'").get(t.id).n;
-      if (hard > 0) add(t.id, 'first_step', `给「${t.title}」补一个明确的第一步`, `历史上这个任务被标记为「太难」${hard} 次，缺少第一步是常见卡点。`, 25);
+  const slot = r.defaultEstimate;
+  const evidence = (detail) => `依据：${detail}`;
+  // 维度一：负荷节奏与预估校准
+  if (r.todayLoad > r.maxDailyFocus) {
+    add(null, '负荷节奏 · 限额聚焦', `今天只保留 ${r.maxDailyFocus} 件必做，其余顺延或移入预备池`,
+      `${evidence(`今天到期 / 逾期共 ${r.todayLoad} 件，超过你设定的每日 ${r.maxDailyFocus} 个重点上限；当前未完成 ${r.openTasks} 件。`)}｜下一步：先按「逾期优先 → 截止最近 → 优先级」选出 ${r.maxDailyFocus} 件，其余点「调整截止日」改期。`, null, 0.92);
+  }
+  if (r.avgDailyMin > 0 && r.overrunRatio > 1.25) {
+    const factor = Math.min(2, Math.round(r.overrunRatio * 10) / 10);
+    add(null, '负荷节奏 · 预估校准', `同类任务的预计时长按 ${factor} 倍上调，并优先拆小`,
+      `${evidence(`近 30 天完成 ${r.done30} 件，实际专注 / 预估平均为 ${r.overrunRatio} 倍；单步偏好 ${slot} 分钟，近 14 天真实日均 ${r.avgDailyMin} 分钟。`)}｜下一步：新建任务时把预估从 ${slot} 分钟提高到 ${Math.round(slot * factor)} 分钟，或直接拆成两个 ${slot} 分钟小块。`, Math.round(slot * factor), 0.9);
+  }
+  if (r.avgDailyMin === 0) {
+    add(null, '负荷节奏 · 启动第一拍', `今天先完成 1 个 ${slot} 分钟的最小任务，建立打卡节奏`,
+      `${evidence('近 14 天还没有打卡记录，缺少可用于估算的节奏数据。')}｜下一步：从「今天要处理」里选一件最短的事，用执行台开始 ${slot} 分钟计时。`, slot, 0.85);
+  }
+  // 维度二：逾期与截止风险
+  if (r.overdueList.length) {
+    const first = r.overdueList[0];
+    const oldest = Math.max(...r.overdueList.map((t) => Math.max(0, -dayDiff(dayOfIso(t.due_at || t.adjusted_due_at) || r.today, r.today))));
+    add(first.id, '截止风险 · 优先清逾期', `先处理「${first.title}」，再安排新的计划`,
+      `${evidence(`当前 ${r.overdueTasks} 件逾期，最长逾期 ${oldest} 天；按「逾期优先 → 截止最近 → 优先级」这件排在最前。`)}｜下一步：今天用 ${slot} 分钟启动它，若确实做不完就用「调整截止日」明确改期。`, slot, 0.95);
+  }
+  if (r.soonList.length && !r.overdueList.length) {
+    const next = r.soonList[0];
+    add(next.id, '截止风险 · 临近准备', `提前为「${next.title}」准备资料与第一步`,
+      `${evidence(`未来 2 天内有 ${r.soonTasks} 件即将截止，最近一件是「${next.title}」；当前连续打卡 ${r.streak} 天。`)}｜下一步：先花 ${slot} 分钟备齐资料并写出第一步，避免到期当天赶工。`, slot, 0.82);
+  }
+  // 维度三：任务拆解与第一步
+  for (const t of r.openList.slice(0, 30)) {
+    if (t.estimate_minutes > 60) {
+      add(t.id, '拆解执行 · 缩小单块', `把「${t.title}」拆成 2 个 ${slot} 分钟以内的小步骤`,
+        `${evidence(`单个任务预估 ${t.estimate_minutes} 分钟，超过单步偏好 ${slot} 分钟；历史实际 / 预估 ${r.overrunRatio} 倍。`)}｜下一步：先定第一个 ${slot} 分钟能交付的具体产出，再排第二块。`, slot, 0.88);
+    }
+    const hard = db.prepare("SELECT count(*) AS n FROM logs WHERE task_id = ? AND reason = '太难'").get(t.id).n;
+    if (hard > 0) {
+      add(t.id, '拆解执行 · 补齐第一步', `给「${t.title}」写一个不需要思考就能开始的第一步`,
+        `${evidence(`这个任务被标记为「太难」${hard} 次；累计「太难」${r.reasons['太难'] || 0} 次，通常卡在启动而非能力。`)}｜下一步：把第一步写成具体动作（如「打开文件并写 3 行提纲」），限时 ${slot} 分钟。`, slot, 0.9);
     }
   }
-  const slow = db.prepare(`SELECT t.* FROM tasks t
-    WHERE COALESCE(NULLIF(t.user_id,''), (SELECT p.user_id FROM plans p WHERE p.id = t.plan_id)) = ?
-      AND t.status = 'done' AND t.completed_at IS NOT NULL AND t.due_at IS NOT NULL`).all(uid);
-  for (const raw of slow) {
-    const t = decRow('tasks', raw);
-    const diffMin = Math.round((Date.parse(t.completed_at) - Date.parse(t.due_at)) / 60000);
-    if (diffMin > 15) add(t.id, 'estimate', `下次把「${t.title}」预估为 ${Math.ceil(t.estimate_minutes * 1.5)} 分钟`, `这次比原计划多花了 ${diffMin} 分钟，原预估偏乐观。`, Math.ceil(t.estimate_minutes * 1.5));
+  // 维度四：执行阻力与取舍
+  const interrupt = r.reasons['被打断'] || 0, unimportant = r.reasons['不重要'] || 0;
+  if (interrupt > 0 || r.pauseCount >= 3) {
+    add(null, '执行阻力 · 固定专注时段', `为高优先级任务固定一段不被打断的 ${slot} 分钟`,
+      `${evidence(`历史「被打断」${interrupt} 次，累计暂停 ${r.pauseCount} 次；近 14 天打卡 ${r.days14} 天。`)}｜下一步：每天固定同一时段，开始前把消息提醒静音，只做一件事。`, slot, 0.86);
+  }
+  if (r.delayCount >= 2) {
+    add(null, '执行阻力 · 减量代替延期', `连续延期时先减量或拆小，而不是继续往后挪`,
+      `${evidence(`累计延期 ${r.delayCount} 次，近 30 天实际用时约为预估的 ${r.overrunRatio} 倍。`)}｜下一步：把下一次执行缩到 ${slot} 分钟，只完成核心部分，剩下的另起一件。`, slot, 0.84);
+  }
+  if (unimportant > 0) {
+    add(null, '取舍聚焦 · 及时放下', `被标记为「不重要」的事项直接作废或移出计划`,
+      `${evidence(`历史「不重要」${unimportant} 次；当前未完成 ${r.openTasks} 件。`)}｜下一步：在任务列表里对确认不重要的条目点「作废」，把注意力还给真正要做的事。`, null, 0.8);
+  }
+  // 维度五：计划结构与数据完整性
+  if (r.noDueTasks > 0) {
+    add(null, '计划结构 · 补齐截止日', `给 ${r.noDueTasks} 件没有截止日的任务补上日期或移入预备池`,
+      `${evidence(`当前有 ${r.noDueTasks} 件未完成任务没有截止日，无法进入「今天要处理」排序，也容易长期悬着。`)}｜下一步：确定要做就设截止日，暂时不做就转入预备池或作废。`, null, 0.8);
+  }
+  if (r.emptyPlans > 0) {
+    add(null, '计划结构 · 清理空计划', `为 ${r.emptyPlans} 个没有任务的计划补任务或作废`,
+      `${evidence(`当前有 ${r.emptyPlans} 个有效计划下没有任何未作废任务，会占用计划列表与完成率视野。`)}｜下一步：把相关任务归入该计划，或确认不需要后点「作废」。`, null, 0.78);
+  }
+  if (r.staleTasks > 0) {
+    add(null, '计划结构 · 清理停滞任务', `对 ${r.staleTasks} 件超过 7 天未动的任务做一次「做 / 改期 / 放弃」`,
+      `${evidence(`有 ${r.staleTasks} 件待办创建超过 7 天仍未开始，累计未完成 ${r.openTasks} 件。`)}｜下一步：按截止日排序逐条决定，别让旧任务一直占着心理负担。`, null, 0.83);
+  }
+  // 维度六：节奏保护与正向反馈
+  if (r.streak >= 3) {
+    add(null, '节奏保护 · 保持可持续量', `保持连续 ${r.streak} 天的节奏，今天不额外加码`,
+      `${evidence(`当前连续打卡 ${r.streak} 天，近 14 天真实日均 ${r.avgDailyMin} 分钟；今天到期 / 逾期 ${r.todayLoad} 件。`)}｜下一步：按既定重点完成即可，留出余量比一次排满更能持续。`, slot, 0.8);
+  } else if (r.avgDailyMin > 0 && r.avgDailyMin < 30) {
+    add(null, '节奏保护 · 稳步加量', `以 ${slot} 分钟为起点，稳定 3 天后再考虑加一段`,
+      `${evidence(`近 14 天真实日均 ${r.avgDailyMin} 分钟，低于一个完整专注段 ${slot} 分钟。`)}｜下一步：连续 3 天各完成 1 个 ${slot} 分钟时段，再决定是否加量。`, slot, 0.8);
   }
   return suggestionsFor(uid);
 }
@@ -1008,6 +1147,46 @@ function todayCardsFor(uid, plans, tasks, rows, today) {
   soon.sort(byTodayOrder);
   return { cards, soon, yesterdayMissed, restAvailable, missedThisWeek: missed.length, streak: streakWithRest(daySet, today) };
 }
+// 用户真实执行情况画像：预备池分析与规划建议共用同一口径，所有结论必须引用这里的实际数字。
+function userReality(uid) {
+  const today = cnDay();
+  const from14 = dayAdd(today, -13);
+  const rows = checkinRows(uid, from14);
+  const minutes14 = rows.reduce((s, r) => s + (Number(r.minutes) || 0), 0);
+  const days14 = new Set(rows.map((r) => r.day)).size;
+  const avgDailyMin = Math.round(minutes14 / 14);
+  const prof = profileOf(uid);
+  const defaultEstimate = Number(prof.default_estimate) || 25;
+  const maxDailyFocus = Number(prof.max_daily_focus) || 3;
+  const tasks = db.prepare('SELECT * FROM tasks WHERE user_id = ? OR plan_id IN (SELECT id FROM plans WHERE user_id = ?)').all(uid, uid).map((r) => decRow('tasks', r));
+  const open = tasks.filter((t) => t.status === 'todo' || t.status === 'doing');
+  const dueOf = (t) => dayOfIso(t.due_at || t.adjusted_due_at);
+  const gapOf = (t) => { const d = dueOf(t); return d ? dayDiff(d, today) : null; };
+  const overdue = open.filter((t) => { const g = gapOf(t); return g !== null && g < 0; });
+  const soon = open.filter((t) => { const g = gapOf(t); return g !== null && g >= 0 && g <= 2; });
+  const noDue = open.filter((t) => gapOf(t) === null).length;
+  const stale = open.filter((t) => t.created_at && dayDiff(dayOfIso(t.created_at) || today, today) <= -7).length;
+  const done30 = tasks.filter((t) => t.status === 'done' && t.completed_at && dayDiff(dayOfIso(t.completed_at), today) >= -29);
+  const measured = done30.filter((t) => t.estimate_minutes > 0 && t.actual_focus_sec > 0);
+  const overrunRatio = measured.length
+    ? Math.round(measured.reduce((s, t) => s + (t.actual_focus_sec / 60) / t.estimate_minutes, 0) / measured.length * 100) / 100 : 1;
+  const logRows = db.prepare(`SELECT l.reason FROM logs l JOIN tasks t ON t.id = l.task_id
+    WHERE COALESCE(NULLIF(t.user_id,''), (SELECT p.user_id FROM plans p WHERE p.id = t.plan_id)) = ?`).all(uid);
+  const reasons = {};
+  for (const l of logRows) if (l.reason) reasons[l.reason] = (reasons[l.reason] || 0) + 1;
+  const plans = db.prepare("SELECT id FROM plans WHERE user_id = ? AND status = 'active'").all(uid);
+  const emptyPlans = plans.filter((p) => !tasks.some((t) => t.plan_id === p.id && t.status !== 'voided')).length;
+  return {
+    today, avgDailyMin, minutes14, days14, defaultEstimate, maxDailyFocus,
+    todayLoad: open.filter((t) => { const g = gapOf(t); return g !== null && g <= 0; }).length,
+    openTasks: open.length, overdueTasks: overdue.length, soonTasks: soon.length,
+    noDueTasks: noDue, staleTasks: stale, done30: done30.length,
+    overrunRatio, reasons, pauseCount: tasks.reduce((s, t) => s + (Number(t.pause_count) || 0), 0),
+    delayCount: tasks.reduce((s, t) => s + (Number(t.delay_count) || 0), 0),
+    emptyPlans, streak: streakWithRest(new Set(rows.map((r) => r.day)), today),
+    overdueList: overdue, soonList: soon, openList: open, doneList: done30
+  };
+}
 // 周报汇总：周一到周日的投入量、打卡天数、分钟数 + 上周同口径环比
 function weekAgg(rows, weekStart) {
   const end = dayAdd(weekStart, 6);
@@ -1061,6 +1240,8 @@ function bootstrap(uid) {
   const today = cnDay();
   const rows = checkinRows(uid, dayAdd(today, -400));
   const allTasks = [...withTasks.flatMap((p) => p.tasks || []), ...standaloneTasks];
+  // 执行台已执行任务自动生成汇总描述（不依赖前端内存缓存，刷新或换设备都能看到）
+  for (const t of allTasks) if (t.status === 'done') t.summary = gentleSummary(t);
   const goals = withTasks.map((p) => planGoalStats(p, p.tasks || [], rows, today));
   const todayCards = todayCardsFor(uid, withTasks, allTasks, rows, today);
   return {
@@ -1580,10 +1761,25 @@ async function handle(req, res) {
         b.color === undefined ? (t.color || '') : colorOf(b.color, t.color || ''),
         dueDay ? dueIsoOf(dueDay) : (t.due_at || null),
         dueDay ? dueIsoOf(dueDay) : (t.adjusted_due_at || t.due_at || null),
-        Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : t.estimate_minutes,
+        Number.isFinite(minutes) && minutes >= 5 && minutes <= 1440 ? Math.round(minutes) : t.estimate_minutes,
         nextPlanId, id);
     scheduleBackup('task-meta');
     return send(res, 200, { ok: true });
+  }
+  // 执行台：正在执行的任务可随时修改预计总时长，倒计时与执行汇总按新总时长重新计算
+  const estimateMatch = p.match(/^\/api\/tasks\/([^/]+)\/estimate$/);
+  if (method === 'POST' && estimateMatch) {
+    const id = estimateMatch[1];
+    if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
+    const t = getTask(id);
+    const b = await readBody(req);
+    const minutes = Number(b.estimateMinutes);
+    if (!Number.isFinite(minutes) || minutes < 5 || minutes > 1440) return send(res, 400, { error: '预计总时长需为 5–1440 分钟' });
+    const next = Math.round(minutes);
+    db.prepare('UPDATE tasks SET estimate_minutes = ? WHERE id = ?').run(next, id);
+    logEvent(id, 'estimate-updated', null, { from: t.estimate_minutes, to: next });
+    scheduleBackup('task-estimate');
+    return send(res, 200, getTask(id));
   }
   // 立即完成计划：完成其下全部未完成任务并记正常打卡，写入实际完成日期供提前/拖后比较
   const planCompleteMatch = p.match(/^\/api\/plans\/([^/]+)\/complete$/);
@@ -1957,11 +2153,22 @@ async function handle(req, res) {
     return send(res, 201, { id });
   }
 
-  const planAction = p.match(/^\/api\/plans\/([^/]+)\/(void|delete)$/);
+  const planAction = p.match(/^\/api\/plans\/([^/]+)\/(void|delete|activate)$/);
   if (method === 'POST' && planAction) {
     const [, id, action] = planAction;
     const plan = db.prepare('SELECT * FROM plans WHERE id = ? AND user_id = ?').get(id, uid);
     if (!plan) return send(res, 404, { error: '计划不存在' });
+    if (action === 'activate') {
+      if (plan.status === 'voided') return send(res, 400, { error: '已作废的计划不能激活' });
+      const doneTasks = db.prepare("SELECT id FROM tasks WHERE plan_id = ? AND status IN ('done','skipped')").all(id);
+      for (const t of doneTasks) restoreTaskActivation(t.id, uid);
+      db.prepare("UPDATE plans SET completed_at = NULL, status = 'active' WHERE id = ?").run(id);
+      scheduleBackup('plan-activate');
+      return send(res, 200, { ok: true, reactivated: doneTasks.length });
+    }
+    // 关联任务未完成时不允许删除或作废：先完成任务，再处理计划
+    const pending = db.prepare("SELECT count(*) AS n FROM tasks WHERE plan_id = ? AND status NOT IN ('done','voided')").get(id).n;
+    if (pending > 0) return send(res, 400, { error: '有未完成的任务，请完成任务后删除计划' });
     if (action === 'delete') {
       const executed = db.prepare("SELECT count(*) AS n FROM tasks WHERE plan_id = ? AND (run_started_at IS NOT NULL OR status IN ('doing','done','skipped'))").get(id).n;
       if (executed > 0) return send(res, 400, { error: '这个计划已经有执行记录，不能删除；请用「作废」保留记录' });
@@ -2030,7 +2237,7 @@ async function handle(req, res) {
     return send(res, 200, { ok: true, moved: true, direction: dir });
   }
 
-  const taskAction = p.match(/^\/api\/tasks\/([^/]+)\/(start|pause|resume|delay|complete|void|delete)$/);
+  const taskAction = p.match(/^\/api\/tasks\/([^/]+)\/(start|pause|resume|delay|complete|void|delete|activate)$/);
   if (method === 'POST' && taskAction) {
     const [, id, action] = taskAction;
     if (!taskOwnedBy(id, uid)) return send(res, 404, { error: 'task not found' });
@@ -2049,13 +2256,19 @@ async function handle(req, res) {
       scheduleBackup('task-void');
       return send(res, 200, { ok: true });
     }
+    if (action === 'activate') {
+      if (t.status !== 'done' && t.status !== 'skipped') return send(res, 400, { error: '只有已完成或未完成跳过的任务可以激活继续完成' });
+      restoreTaskActivation(id, uid);
+      scheduleBackup('task-activate');
+      return send(res, 200, getTask(id));
+    }
     const ts = nowISO();
     if (action === 'start') {
       if (t.status !== 'todo') return send(res, 400, { error: 'task already started' });
       let b = {};
       try { b = await readBody(req); } catch { /* 无请求体时按默认时长 */ }
       const minutes = Number(b.estimateMinutes);
-      const setupMinutes = Number.isFinite(minutes) && minutes >= 5 && minutes <= 480 ? Math.round(minutes) : null;
+      const setupMinutes = Number.isFinite(minutes) && minutes >= 5 && minutes <= 1440 ? Math.round(minutes) : null;
       const setupDay = /^\d{4}-\d{2}-\d{2}$/.test(String(b.day || '')) ? String(b.day).slice(0, 10) : '';
       if (setupMinutes) db.prepare('UPDATE tasks SET estimate_minutes = ? WHERE id = ?').run(setupMinutes, id);
       if (setupDay) { const due = dueIsoOf(setupDay); db.prepare('UPDATE tasks SET due_at = ?, adjusted_due_at = ? WHERE id = ?').run(due, due, id); }
@@ -2289,7 +2502,10 @@ const ACTION_RULES = [
   [/^\/api\/plans$/, '新建计划'],
   [/^\/api\/plans\/[^/]+\/meta$/, '编辑计划'],
   [/^\/api\/plans\/[^/]+\/complete$/, '完成计划'],
+  [/^\/api\/plans\/[^/]+\/activate$/, '激活计划继续完成'],
   [/^\/api\/tasks\/[^/]+\/meta$/, '编辑任务'],
+  [/^\/api\/tasks\/[^/]+\/estimate$/, '修改预计总时长'],
+  [/^\/api\/tasks\/[^/]+\/activate$/, '激活任务继续完成'],
   [/^\/api\/tasks\/[^/]+\/adjust$/, '调整任务截止日'],
   [/^\/api\/admin\/users\/batch-delete$/, '批量删除账号'],
   [/^\/api\/access\/add$/, '添加访问规则'],
