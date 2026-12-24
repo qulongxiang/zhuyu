@@ -386,7 +386,7 @@ function todayBuckets() {
 }
 
 // ---------- 渲染：闭环「今天要处理」行动区 ----------
-// 数据来自后端计算层 state.todayCards：昨日漏打卡自动置顶，黄卡解释休息日、红卡解释滚入今日，
+// 数据来自后端计算层 state.todayCards：按逾期优先 → 截止日最近 → 优先级排序，昨日漏打卡以黄卡解释休息日、红卡解释滚入今日，
 // 逾期显示天数并给「立即完成 / 调整计划」两个出口；补记最近 6 天带「补」标、按真实日期参与推算。
 // ---------- 渲染：闭环「今天要处理」行动区 ----------
 // 只显示逾期未处理与今天截止的任务；临近任务（截止日距今 <=2 天）收进隐藏菜单。
@@ -399,7 +399,7 @@ function todayRowHtml(c, i, pg, maxDay, minDay) {
   return `<div class="today-row ${tone} ${toneClass(c.color)} ${c.pinned ? 'pinned' : ''}" data-task="${esc(c.taskId)}">
       <span class="today-no">${String((pg.page - 1) * PAGE_SIZE + i + 1).padStart(2, '0')}</span>
       <div class="today-main">
-        <div class="today-title">${colorDot(c.color)}${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? '<span class="pin-tag">已置顶</span>' : ''}</div>
+        <div class="today-title">${colorDot(c.color)}${priorityTag(c.priority)}<span>${esc(c.title)}</span>${c.pinned ? `<span class="pin-tag">${c.tone === 'rest' ? '昨日漏打卡' : '滚入今日'}</span>` : ''}</div>
         <div class="today-meta">
           <span>${esc(c.planTitle)}</span><span>截止 ${esc(c.due)}</span><span class="dday">${esc(dday)}</span>
           <span>连续 ${c.streak} 天</span>

@@ -968,7 +968,7 @@ function planGoalStats(plan, tasks, rows, today) {
     sortOrder: Number(plan.sort_order) || 0
   };
 }
-// 今日清单卡片：昨日漏打卡自动置顶，黄卡解释休息日、红卡解释滚入今日，逾期显示天数与两个出口。
+// 今日清单卡片：按「逾期优先 → 截止日最近 → 优先级高到低」排序；昨日漏打卡以黄卡解释休息日、红卡解释滚入今日，逾期显示天数与两个出口。
 function todayCardsFor(uid, plans, tasks, rows, today) {
   const daySet = daySetOf(rows);
   const missed = missedDaysThisWeek(daySet, today);
@@ -997,9 +997,15 @@ function todayCardsFor(uid, plans, tasks, rows, today) {
     };
     if (gap > 0) { card.dday = gap; soon.push(card); } else cards.push(card);
   }
-  const byPriority = (a, b) => (b.pinned - a.pinned) || (b.overdue - a.overdue) || String(a.due).localeCompare(String(b.due));
-  cards.sort(byPriority);
-  soon.sort((a, b) => String(a.due).localeCompare(String(b.due)));
+  // 今日待办排序：逾期任务优先 → 截止日由近到远 → 优先级高到低（高 / 普通 / 低）
+  const priorityRank = { high: 0, normal: 1, low: 2 };
+  const byTodayOrder = (a, b) =>
+    ((b.overdue > 0 ? 1 : 0) - (a.overdue > 0 ? 1 : 0)) ||
+    String(a.due).localeCompare(String(b.due)) ||
+    (priorityRank[a.priority] ?? 1) - (priorityRank[b.priority] ?? 1) ||
+    String(a.taskId).localeCompare(String(b.taskId));
+  cards.sort(byTodayOrder);
+  soon.sort(byTodayOrder);
   return { cards, soon, yesterdayMissed, restAvailable, missedThisWeek: missed.length, streak: streakWithRest(daySet, today) };
 }
 // 周报汇总：周一到周日的投入量、打卡天数、分钟数 + 上周同口径环比
