@@ -148,7 +148,7 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 - **配色整条信息框 + 淡化色值**：6 个语义色改为柔和浅色 token（`--tone-*` / `--tone-*-bg` / `--tone-*-line`），`:is(.item, .exec-task, .today-row, .exec-done-row)[class*="tone-"]` 给整条信息框着浅色背景 + 同色边框 + 左侧色条，色块选择器与色点同步淡化；未选择仍为「无配色」。
 - **执行台已执行横向列表**：`applyExecTab()` 切到已执行页时给 `#execTaskList` 加 `done-view`（`display:block`），每行 `.exec-done-row` 为多列横向网格；`#execSection .exec-grid`（倒计时 + 执行汇总）在已执行页隐藏、未执行页显示；`pagerUI('exec')` 加 `pager-above` 把虚线改到分页条下方，翻页信息位于虚线上方。
 - **首屏顺序**：`week-block`（近 7 天完成情况）移到 `today-block`（待处理列表）上方。
-- **每周日 23:00 备份到 R2**：`wrangler.json` 增加 `triggers.crons = ["0 15 * * 0"]`（北京时间周日 23:00）与 `r2_buckets` 绑定 `BACKUP_R2` → `zzy`；`scheduled()` 直接调 DO 的 `weeklyBackup()`（不经公网 API），全量快照加密写入 `weekly/` 前缀并只保留最新 10 次，元数据记入 `kv`；`GET /api/backup-config` 与 `POST /api/backup/weekly` 供超级账号查看配置 / 手动验证通道。
+- **每周日 23:00 备份到 R2**：`wrangler.json` 增加 `triggers.crons = ["0 15 * * SUN"]`（UTC 周日 15:00 = 北京时间周日 23:00；Cloudflare 星期字段为 1–7，1=周日，故用 `SUN` 而非 Unix cron 的 `0`）与 `r2_buckets` 绑定 `BACKUP_R2` → `zzy`；`scheduled()` 直接调 DO 的 `weeklyBackup()`（不经公网 API），全量快照加密写入 `weekly/` 前缀并只保留最新 10 次，元数据记入 `kv`；`GET /api/backup-config` 与 `POST /api/backup/weekly` 供超级账号查看配置 / 手动验证通道。
 - **数据安全仅超级账号**：`SECURITY_API` 正则覆盖 status / backups / backup / restore / export / import / access / d1 等接口，`isSuper()` 校验在会话门禁之后统一 403；前端 `caps.super` 控制 `securitySection`、访问权限菜单与按钮显隐，管理员 / 普通账号连查看都不允许。
 - **进度看板融合进计划模块**：移除 `goalBoardSection`、`renderGoalBoard()`、`goalSort` 与对应分页；`renderPlans()` 按 `state.goals` 直接输出 `.plan-goal`（完成率进度条、连续打卡、预计完成、打卡次数 / 分钟、提前拖后）与「调整截止日」按钮（`uiPrompt` → `POST /api/plans/:id/meta`），功能不再重复。
 - **测试数据杜绝**：沿用 v24.1 的 DO → D1 持久化写日志（删除 / 更新按序重放，不再被 `INSERT OR IGNORE` 回补复活）与全表清理接口（账号、审计日志、IP 规则、信任设备，支持 `dryRun` / `selfCheck`），本轮所有验收脚本结束自删临时账号并做线上残留复核。
@@ -197,3 +197,7 @@ node scripts/verify-cloud.mjs   # 27 项端到端自检（需 dev 已启动）
 - **计划删除 / 作废守卫**：`/api/plans/:id/(void|delete)` 统一校验关联任务，存在未完成任务时返回「有未完成的任务，请完成任务后删除计划」。
 - **已执行自动生成汇总**：`bootstrap` 为已完成任务生成 `summary`，执行台「已执行」横向列表每条显示自动汇总（专注、暂停、延期、完成时间与计划差异），不依赖前端内存缓存。
 - **预备池与规划建议多维实际化**：新增 `userReality(uid)` 统一采集近 14 天真实打卡分钟 / 日均、近 30 天完成数与实际/预估偏差、未完成与逾期负载、历史「太难 / 被打断 / 不重要」次数、暂停延期与空计划 / 无截止日任务数；预备池分析输出容量可行性、优先级与取舍、拆解与里程碑、技能与卡点、风险与缓冲五个维度（结论 / 依据 / 下一步），模型输出必须包含多维且引用真实统计，否则回落本地规则；规划建议从负荷节奏、截止风险、拆解执行、执行阻力、计划结构、节奏保护六个角度生成带「依据」与「下一步」的建议，刷新时只替换未采纳记录。大模型外发内容仅含预备计划字段与脱敏统计数字。
+
+### v30：修复 Cloudflare Cron 表达式导致自动部署失败
+- **根因**：`wrangler.json` 沿用 Unix cron 写法 `0 15 * * 0`，而 Cloudflare Cron Triggers 的星期字段范围是 **1–7（1=周日，7=周六）**，`0` 非法；Worker 代码已上传成功，但部署末步更新触发器配置时 API 返回 `invalid cron string: 0 15 * * 0 [code: 10100]`，导致整次构建判定失败。
+- **修复**：改为 `triggers.crons = ["0 15 * * SUN"]`（UTC 周日 15:00 = 北京时间周日 23:00，官方推荐用三字母缩写避免编号歧义），`scheduled()` 处理器与周备份逻辑不变，D1 `zzy` / R2 `zzy` 数据不受影响。
